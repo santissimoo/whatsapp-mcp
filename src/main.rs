@@ -1,5 +1,7 @@
+mod reader;
 mod send;
 mod store;
+mod watches;
 use serde_json::{Value, json};
 use std::{
     env,
@@ -43,10 +45,10 @@ fn tools() -> Value {
             vec!["recipient_jid", "text"],
         ),
     ];
-    Value::Array(definitions.into_iter().map(|(name, description, mut props, required)| {
-        if name != "whatsapp_status" && name != "send_message" { props.as_object_mut().unwrap().extend(page.as_object().unwrap().clone()); }
+    Value::Array(definitions.into_iter().chain(watches::definitions()).map(|(name, description, mut props, required)| {
+        if matches!(name, "find_chats" | "read_messages" | "search_messages") { props.as_object_mut().unwrap().extend(page.as_object().unwrap().clone()); }
         json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-            "annotations":{"readOnlyHint":name != "send_message","destructiveHint":false,"openWorldHint":name == "send_message"}})
+            "annotations":{"readOnlyHint":!matches!(name,"send_message"|"watches.create"|"watches.ack"|"watches.delete"),"destructiveHint":name == "watches.delete","openWorldHint":matches!(name,"send_message"|"watches.create")}})
     }).collect())
 }
 
@@ -54,7 +56,7 @@ fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
-fn handle(path: &std::path::Path, request: Value) -> Option<Value> {
+fn handle(reader: &reader::Reader, request: Value) -> Option<Value> {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     if !request.is_object()
         || request["jsonrpc"] != "2.0"
@@ -95,23 +97,14 @@ fn handle(path: &std::path::Path, request: Value) -> Option<Value> {
             {
                 return Some(error(&id, -32602, "Unknown tool argument"));
             }
-            let call = if name == "send_message" {
-                send::call(path, args)
+            let call = if name.starts_with("watches.") {
+                watches::call(reader, name, args)
+                    .map(|value| (value, false))
+                    .map_err(|e| e.to_string())
             } else {
-                store::call(path, name, args)
+                reader.call(name, args)
             };
-            let (payload, failed) = match call {
-                Ok(mut v) => {
-                    if name == "whatsapp_status" {
-                        v.as_object_mut()
-                            .unwrap()
-                            .extend(send::status().as_object().unwrap().clone());
-                    }
-                    let failed = name == "send_message" && v["accepted"] != true;
-                    (v, failed)
-                }
-                Err(e) => (json!({"error":e}), true),
-            };
+            let (payload, failed) = call.unwrap_or_else(|e| (json!({"error":e}), true));
             json!({"content":[{"type":"text","text":payload.to_string()}],"structuredContent":payload,"isError":failed})
         }
         _ => return Some(error(&id, -32601, "Method not found")),
@@ -123,7 +116,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "whatsapp-mcp [--status | --version]\nDefault: MCP over stdin/stdout. WHATSAPP_CHAT_DB overrides the local database path."
+            "whatsapp-mcp [--status | --version | --watch-service | --watch-once]\nDefault: MCP over stdin/stdout. WHATSAPP_CHAT_DB overrides the local database path."
         );
         return Ok(());
     }
@@ -131,22 +124,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("whatsapp-mcp {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    if !args.is_empty() && args != ["--status"] {
-        return Err("Expected --status, --version, --help, or no arguments".into());
-    }
+
     let path = match env::var_os("WHATSAPP_CHAT_DB") {
         Some(path) => PathBuf::from(path),
         None => PathBuf::from(env::var_os("HOME").ok_or("HOME or WHATSAPP_CHAT_DB must be set")?)
             .join("Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite"),
     };
-    if args == ["--status"] {
-        let mut status = store::call(&path, "whatsapp_status", &json!({}))?;
-        status
-            .as_object_mut()
-            .unwrap()
-            .extend(send::status().as_object().unwrap().clone());
-        println!("{status}");
-        return Ok(());
+    let reader = reader::Reader::new(&path)?;
+    match args.as_slice() {
+        [arg] if arg == "--status" => {
+            println!("{}", reader.read("whatsapp_status", &json!({}))?);
+            return Ok(());
+        }
+        [arg] if arg == "--watch-service" || arg == "--watch-once" => {
+            return watches::serve(&reader, arg == "--watch-once");
+        }
+        [] => {}
+        _ => return Err(
+            "Expected --status, --version, --watch-service, --watch-once, --help, or no arguments"
+                .into(),
+        ),
     }
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
@@ -168,7 +165,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let response = match serde_json::from_slice(&line) {
-            Ok(request) => handle(&path, request),
+            Ok(request) => handle(&reader, request),
             Err(_) => Some(error(&Value::Null, -32700, "Invalid JSON")),
         };
         if let Some(response) = response {

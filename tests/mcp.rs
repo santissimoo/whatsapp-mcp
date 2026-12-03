@@ -34,6 +34,7 @@ impl Fixture {
     fn run(&self, requests: &[Value]) -> Vec<Value> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_whatsapp-mcp"))
             .env("WHATSAPP_CHAT_DB", &self.db)
+            .env("WHATSAPP_WATCH_DB", self.dir.join("watches.sqlite"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -79,7 +80,7 @@ fn protocol_and_errors() {
     ]);
     assert_eq!(r.len(), 4);
     assert_eq!(r[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(r[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(r[1]["result"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(r[2]["error"]["code"], -32601);
     assert_eq!(r[3]["result"]["isError"], true);
     assert_eq!(

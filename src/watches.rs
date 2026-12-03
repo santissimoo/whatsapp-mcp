@@ -1,0 +1,843 @@
+use crate::reader::Reader;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const APPLE_EPOCH: f64 = 978_307_200.0;
+const POLL_INTERVAL: Duration = Duration::from_secs(10);
+const REPLAY_MS: i64 = 5 * 60 * 1000;
+const ACK_INTERVAL_MS: i64 = 30 * 60 * 1000;
+const DELIVERY_LEASE_MS: i64 = 30 * 1000;
+const MAX_RESENDS: i64 = 48;
+const MAX_POSTS_PER_CYCLE: usize = 20;
+
+const SCHEMA: &str = "
+    PRAGMA foreign_keys=ON;
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS watch (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ('ww_' || lower(hex(randomblob(16)))),
+        kind TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        label TEXT,
+        require_ack INTEGER NOT NULL,
+        hook TEXT,
+        since_ms INTEGER NOT NULL,
+        high_ms INTEGER NOT NULL,
+        expires_ms INTEGER,
+        last_ok_ms INTEGER,
+        last_event_ms INTEGER,
+        last_delivered_ms INTEGER,
+        scan_error TEXT,
+        wakes INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (kind, channel, environment, thread)
+    );
+    CREATE TABLE IF NOT EXISTS delivery (
+        watch TEXT NOT NULL REFERENCES watch(id) ON DELETE CASCADE,
+        message_id INTEGER NOT NULL,
+        time_ms INTEGER NOT NULL,
+        due_ms INTEGER,
+        require_ack INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        try_token INTEGER NOT NULL DEFAULT 0,
+        acked INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        PRIMARY KEY (watch, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS delivery_due ON delivery(due_ms) WHERE due_ms IS NOT NULL;
+";
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock is before the Unix epoch")
+        .as_millis() as i64
+}
+
+fn db_path() -> Result<PathBuf> {
+    let path = match env::var_os("WHATSAPP_WATCH_DB") {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(env::var_os("HOME").ok_or("HOME must be set")?)
+            .join("Library/Application Support/whatsapp-mcp/watches.sqlite"),
+    };
+    if !path.is_absolute() {
+        return Err("WHATSAPP_WATCH_DB must be an absolute path".into());
+    }
+    Ok(path)
+}
+
+fn open(path: &Path) -> Result<Connection> {
+    let parent = path.parent().ok_or("Watch database directory is missing")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path)?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err("Watch database permissions must be private (0600)".into());
+    }
+    let db = Connection::open(path)?;
+    db.busy_timeout(Duration::from_secs(5))?;
+    db.execute_batch(SCHEMA)?;
+    Ok(db)
+}
+
+pub fn definitions() -> [(&'static str, &'static str, Value, Vec<&'static str>); 4] {
+    let string = json!({"type":"string","minLength":1});
+    let thread = json!({"type":"object","properties":{"environmentId":string,"threadId":string},"required":["environmentId","threadId"],"additionalProperties":false});
+    [
+        (
+            "watches.create",
+            "Wake a T3 thread for new WhatsApp messages. Use a chat JID from find_chats. A T3 webhook URL is required for new watches.",
+            json!({
+                "t3Thread":thread,"kind":{"type":"string","enum":["dm","conversation"]},
+                "target":{"type":"object","properties":{"channel":string,"userId":string},"additionalProperties":false},
+                "sinceTs":{"type":["string","null"],"description":"Unix epoch seconds as a decimal string. Defaults to now."},
+                "requireAck":{"type":"boolean"},"expiresAt":{"type":["string","null"]},
+                "label":{"type":"string","maxLength":120},"webhookUrl":{"type":"string","description":"Private T3 scheduled task webhook URL"}
+            }),
+            vec!["t3Thread", "kind", "target"],
+        ),
+        (
+            "watches.list",
+            "List WhatsApp watches with health and optionally filter by T3 thread.",
+            json!({"t3Thread":thread}),
+            vec![],
+        ),
+        (
+            "watches.ack",
+            "Acknowledge handled wake keys so a requireAck watch stops retrying them.",
+            json!({"id":string,"keys":{"type":"array","minItems":1,"maxItems":100,"items":string}}),
+            vec!["id", "keys"],
+        ),
+        (
+            "watches.delete",
+            "Remove a WhatsApp watch and its pending deliveries.",
+            json!({"id":string}),
+            vec!["id"],
+        ),
+    ]
+}
+
+fn t3_thread(value: &Value) -> Result<(&str, &str)> {
+    let field = |name: &str| {
+        value[name].as_str().filter(|v| {
+            !v.is_empty()
+                && v.len() < 256
+                && v.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b":_-".contains(&c))
+        })
+    };
+    field("environmentId")
+        .zip(field("threadId"))
+        .ok_or_else(|| "t3Thread {environmentId, threadId} is required".into())
+}
+
+fn active_hook(value: &str) -> bool {
+    value
+        .strip_prefix("https://relay.t3.codes/")
+        .is_some_and(|path| {
+            !path.is_empty()
+                && path.len() <= 4096
+                && path
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"/._~?&=%+-".contains(&c))
+        })
+}
+
+fn watch_channel(args: &Value) -> Result<(&str, &str)> {
+    let kind = args["kind"].as_str().unwrap_or_default();
+    let target = &args["target"];
+    let (field, message) = match kind {
+        "dm" => ("userId", "dm needs target {userId} with a direct chat JID"),
+        "conversation" => (
+            "channel",
+            "conversation needs target {channel} with a chat JID",
+        ),
+        _ => return Err("kind must be dm or conversation".into()),
+    };
+    let channel = target[field]
+        .as_str()
+        .filter(|jid| {
+            let Some((id, server)) = jid.split_once('@') else {
+                return false;
+            };
+            !id.is_empty()
+                && id.len() <= 64
+                && id.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+                && match server {
+                    "lid" | "s.whatsapp.net" | "c.us" => true,
+                    "g.us" => kind == "conversation",
+                    _ => false,
+                }
+        })
+        .ok_or(message)?;
+    Ok((kind, channel))
+}
+
+fn expiry(db: &Connection, value: &Value) -> Result<Option<i64>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let date = value
+        .as_str()
+        .filter(|date| {
+            date.contains('T')
+                && (date.ends_with('Z') || date.get(19..).is_some_and(|tz| tz.contains(['+', '-'])))
+        })
+        .ok_or("expiresAt must be an ISO timestamp with a timezone")?;
+    let ms = db.query_row(
+        "SELECT CAST(unixepoch(?, 'subsec') * 1000 AS INTEGER)",
+        [date],
+        |r| r.get::<_, Option<i64>>(0),
+    )?;
+    ms.map(Some)
+        .ok_or_else(|| "expiresAt must be an ISO timestamp with a timezone".into())
+}
+
+fn since(value: &Value, now: i64) -> Result<i64> {
+    if value.is_null() {
+        // Incoming rows can have second-resolution timestamps even when the
+        // local clock has milliseconds. Include the current second.
+        return Ok(now - now.rem_euclid(1000) - 1);
+    }
+    value
+        .as_str()
+        .filter(|s| {
+            !s.is_empty() && s.len() <= 20 && s.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        })
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|seconds| *seconds < 253_402_300_800.0)
+        .map(|seconds| (seconds * 1000.0).round() as i64)
+        .ok_or_else(|| "sinceTs must be a Unix timestamp in decimal seconds".into())
+}
+
+fn create(db: &mut Connection, reader: &Reader, args: &Value, now: i64) -> Result<Value> {
+    let (environment, thread) = t3_thread(&args["t3Thread"])?;
+    let (kind, channel) = watch_channel(args)?;
+    let expires = expiry(db, &args["expiresAt"])?;
+    let since = since(&args["sinceTs"], now)?;
+    let label = args
+        .get("label")
+        .map(|v| {
+            v.as_str()
+                .filter(|s| s.chars().count() <= 120)
+                .ok_or("label must be at most 120 characters")
+        })
+        .transpose()?;
+    let require_ack = args
+        .get("requireAck")
+        .map(|v| v.as_bool().ok_or("requireAck must be a boolean"))
+        .transpose()?
+        .unwrap_or(false);
+    let hook = args
+        .get("webhookUrl")
+        .map(|v| {
+            v.as_str()
+                .filter(|v| active_hook(v))
+                .ok_or("webhookUrl must be a T3 webhook URL on https://relay.t3.codes")
+        })
+        .transpose()?;
+    if expires.is_some_and(|expires| expires <= now) {
+        return Err("expiresAt must be in the future".into());
+    }
+    let matches = reader.read("find_chats", &json!({"query":channel,"limit":100}))?;
+    if !matches["chats"]
+        .as_array()
+        .is_some_and(|chats| chats.iter().any(|chat| chat["id"] == channel))
+    {
+        return Err("The exact chat JID is not visible in WhatsApp; use find_chats".into());
+    }
+
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM watch WHERE kind=?1 AND channel=?2 AND environment=?3 AND thread=?4 AND expires_ms <= ?5",
+        params![kind, channel, environment, thread, now])?;
+    let existing = tx.query_row(
+        "SELECT id FROM watch WHERE kind=?1 AND channel=?2 AND environment=?3 AND thread=?4 AND hook IS NOT NULL",
+        params![kind, channel, environment, thread], |row| row.get::<_, String>(0),
+    ).optional()?;
+    let id = if let Some(id) = existing {
+        tx.execute("UPDATE watch SET label=?2, require_ack=?3, hook=COALESCE(?4, hook), expires_ms=?5 WHERE id=?1",
+            params![id, label, require_ack, hook, expires])?;
+        if !require_ack {
+            tx.execute(
+                "UPDATE delivery SET due_ms=NULL,error=NULL WHERE watch=?1 AND attempts>0",
+                [&id],
+            )?;
+        }
+        id
+    } else {
+        let hook = hook.ok_or("A T3 webhook URL is required for a new WhatsApp watch")?;
+        tx.query_row(
+            "INSERT INTO watch (kind, channel, environment, thread, label, require_ack, hook, since_ms, high_ms, expires_ms)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9) RETURNING id",
+            params![kind, channel, environment, thread, label, require_ack, hook, since, expires],
+            |row| row.get(0),
+        )?
+    };
+    tx.commit()?;
+    let rows = list(db, Some((environment, thread)), now)?;
+    rows.into_iter()
+        .find(|row| row["id"] == id)
+        .ok_or_else(|| "Watch was removed during creation".into())
+}
+
+fn list(db: &Connection, thread: Option<(&str, &str)>, now: i64) -> Result<Vec<Value>> {
+    let (environment, thread) = thread.unzip();
+    let mut stmt = db.prepare("
+        SELECT id, kind, channel, environment, thread, label, require_ack, hook IS NOT NULL, wakes,
+            strftime('%Y-%m-%dT%H:%M:%fZ', last_event_ms / 1000.0, 'unixepoch'),
+            strftime('%Y-%m-%dT%H:%M:%fZ', last_delivered_ms / 1000.0, 'unixepoch'),
+            strftime('%Y-%m-%dT%H:%M:%fZ', last_ok_ms / 1000.0, 'unixepoch'),
+            COALESCE(scan_error, (SELECT error FROM delivery WHERE watch=w.id AND error IS NOT NULL ORDER BY time_ms DESC LIMIT 1)),
+            (scan_error IS NOT NULL) + (SELECT count(*) FROM delivery WHERE watch=w.id AND error IS NOT NULL),
+            strftime('%Y-%m-%dT%H:%M:%fZ', expires_ms / 1000.0, 'unixepoch'),
+            expires_ms IS NULL OR expires_ms > ?1
+        FROM watch w WHERE ?2 IS NULL OR (environment=?2 AND thread=?3) ORDER BY rowid")?;
+    let rows = stmt.query_map(params![now, environment, thread], |r| {
+        let channel: String = r.get(2)?;
+        let kind: String = r.get(1)?;
+        let mut target = json!({"channel":channel});
+        if kind == "dm" {
+            target["userId"] = json!(channel);
+        }
+        Ok(json!({
+            "id":r.get::<_, String>(0)?,"kind":kind,"target":target,
+            "t3Thread":{"environmentId":r.get::<_, String>(3)?,"threadId":r.get::<_, String>(4)?},
+            "label":r.get::<_, Option<String>>(5)?,"requireAck":r.get::<_, bool>(6)?,"hasWebhook":r.get::<_, bool>(7)?,
+            "wakes":r.get::<_, i64>(8)?,"lastEventAt":r.get::<_, Option<String>>(9)?,
+            "lastDeliveredAt":r.get::<_, Option<String>>(10)?,"lastOkAt":r.get::<_, Option<String>>(11)?,
+            "lastError":r.get::<_, Option<String>>(12)?,"errorCount":r.get::<_, i64>(13)?,
+            "expiresAt":r.get::<_, Option<String>>(14)?,"enabled":r.get::<_, bool>(15)?
+        }))
+    })?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+fn ack(db: &mut Connection, id: &str, keys: &Value) -> Result<Value> {
+    let keys = keys
+        .as_array()
+        .filter(|keys| (1..=100).contains(&keys.len()))
+        .ok_or("keys must contain 1–100 wake keys")?;
+    let tx = db.transaction()?;
+    let channel = tx
+        .query_row("SELECT channel FROM watch WHERE id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?;
+    let prefix = channel.map(|channel| format!("{channel}:"));
+    let mut acked = Vec::new();
+    let mut unknown = Vec::new();
+    for key in keys {
+        let key = key
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() < 100)
+            .ok_or("Invalid wake key")?;
+        let row_id = prefix
+            .as_ref()
+            .and_then(|prefix| key.strip_prefix(prefix))
+            .and_then(|part| part.parse::<i64>().ok());
+        let found = tx.execute("UPDATE delivery SET acked=1, due_ms=NULL, error=NULL WHERE watch=?1 AND message_id=?2 AND try_token>0",
+            params![id, row_id])?;
+        if found > 0 {
+            acked.push(key);
+        } else {
+            unknown.push(key);
+        }
+    }
+    tx.commit()?;
+    Ok(json!({"acked":acked,"unknown":unknown}))
+}
+
+pub fn call(reader: &Reader, tool: &str, args: &Value) -> Result<Value> {
+    let mut db = open(&db_path()?)?;
+    let now = now_ms();
+    match tool {
+        "watches.create" => create(&mut db, reader, args, now),
+        "watches.list" => {
+            Ok(json!({"watches":list(&db, args.get("t3Thread").map(t3_thread).transpose()?, now)?}))
+        }
+        "watches.ack" | "watches.delete" => {
+            let id = args["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or("id is required")?;
+            if tool == "watches.ack" {
+                return ack(&mut db, id, &args["keys"]);
+            }
+            if db.execute("DELETE FROM watch WHERE id=?1", [id])? == 0 {
+                return Err("no such watch".into());
+            }
+            Ok(json!({"deleted":true,"id":id}))
+        }
+        _ => Err("Unknown watch tool".into()),
+    }
+}
+
+struct Watch {
+    id: String,
+    channel: String,
+    since_ms: i64,
+    high_ms: i64,
+}
+
+fn scan_watches(db: &mut Connection, reader: &Reader, now: i64) -> Result<()> {
+    db.execute(
+        "UPDATE watch SET hook=NULL WHERE expires_ms <= ?1 AND hook IS NOT NULL",
+        [now],
+    )?;
+    db.execute(
+        "DELETE FROM delivery WHERE watch IN (SELECT id FROM watch WHERE expires_ms <= ?1)",
+        [now],
+    )?;
+    let watches = {
+        let mut stmt = db.prepare("SELECT id, channel, since_ms, high_ms FROM watch WHERE hook IS NOT NULL ORDER BY rowid")?;
+        stmt.query_map([], |r| {
+            Ok(Watch {
+                id: r.get(0)?,
+                channel: r.get(1)?,
+                since_ms: r.get(2)?,
+                high_ms: r.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for watch in watches {
+        match scan_chat(reader, &watch) {
+            Ok((messages, high_ms)) => {
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let mut inserted = 0;
+                for (message_id, time_ms) in messages {
+                    inserted += tx.execute(
+                        "INSERT OR IGNORE INTO delivery (watch,message_id,time_ms,due_ms,require_ack)
+                         SELECT id,?2,?3,?4,require_ack FROM watch WHERE id=?1 AND hook IS NOT NULL",
+                        params![watch.id, message_id, time_ms, now],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE watch SET high_ms=MAX(high_ms,?2), last_ok_ms=?3, scan_error=NULL,
+                     last_event_ms=CASE WHEN ?4 THEN ?3 ELSE last_event_ms END WHERE id=?1",
+                    params![watch.id, high_ms, now, inserted > 0],
+                )?;
+                tx.commit()?;
+            }
+            Err(_) => {
+                db.execute("UPDATE watch SET scan_error='Could not read the watched WhatsApp chat' WHERE id=?1", [&watch.id])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn signed_agent_message(message: &Value) -> bool {
+    if message["from_me"] != true {
+        return false;
+    }
+    let text = message["text"].as_str().unwrap_or_default().to_lowercase();
+    [
+        "agente de ia de santiago",
+        "agente de ia de santi",
+        "santi's agent",
+        "santiago's agent",
+    ]
+    .iter()
+    .any(|signature| text.contains(signature))
+}
+
+fn scan_chat(reader: &Reader, watch: &Watch) -> Result<(Vec<(i64, i64)>, i64)> {
+    let after_ms = watch.since_ms.max(watch.high_ms.saturating_sub(REPLAY_MS));
+    let mut cursor = None;
+    let mut messages = Vec::new();
+    let mut high_ms = watch.high_ms;
+    loop {
+        let mut args = json!({"chat_id":watch.channel,"limit":100});
+        if let Some(cursor) = &cursor {
+            args["cursor"] = json!(cursor);
+        }
+        let page = reader.read("read_messages", &args)?;
+        let rows = page["messages"]
+            .as_array()
+            .ok_or("Invalid messages page from the reader")?;
+        for row in rows {
+            let Some(seconds) = row["timestamp"].as_f64() else {
+                continue;
+            };
+            let time_ms = ((seconds + APPLE_EPOCH) * 1000.0).round() as i64;
+            if time_ms <= after_ms {
+                return Ok((messages, high_ms));
+            }
+            high_ms = high_ms.max(time_ms);
+            if !signed_agent_message(row) {
+                let id = row["id"]
+                    .as_i64()
+                    .ok_or("Invalid message id from the reader")?;
+                messages.push((id, time_ms));
+            }
+        }
+        let next = page["next_cursor"].as_str().map(str::to_owned);
+        if next.is_none() {
+            return Ok((messages, high_ms));
+        }
+        if next == cursor {
+            return Err("The reader repeated an unchanged cursor".into());
+        }
+        cursor = next;
+    }
+}
+
+struct Delivery {
+    watch: String,
+    message_id: i64,
+    time_ms: i64,
+    channel: String,
+    hook: String,
+    attempt: i64,
+    token: i64,
+    failures: i64,
+    require_ack: bool,
+}
+
+impl Delivery {
+    fn body(&self) -> Value {
+        let key = format!("{}:{}", self.channel, self.message_id);
+        json!({
+            "source":"whatsapp","watchId":self.watch,"channel":self.channel,"key":key,
+            "messageId":self.message_id,"latestTs":format!("{}.{:03}",self.time_ms / 1000,self.time_ms % 1000),
+            "attempt":self.attempt,"deliveryKey":format!("{}:{key}:{}",self.watch,self.attempt)
+        })
+    }
+}
+
+fn claim(db: &mut Connection, now: i64) -> Result<Option<Delivery>> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "UPDATE delivery SET due_ms=NULL,error='Wake was not acknowledged after 48 re-sends'
+         WHERE due_ms <= ?1 AND attempts > ?2 AND require_ack=1",
+        params![now, MAX_RESENDS],
+    )?;
+    let delivery = tx.query_row(
+        "SELECT d.watch, d.message_id, d.time_ms, w.channel, w.hook, d.attempts, d.try_token+1, d.failures, d.require_ack AND w.require_ack
+         FROM delivery d JOIN watch w ON w.id=d.watch
+         WHERE d.due_ms <= ?1 AND w.hook IS NOT NULL AND (w.expires_ms IS NULL OR w.expires_ms > ?1)
+           AND (d.attempts=0 OR w.require_ack)
+         ORDER BY d.time_ms, d.message_id LIMIT 1",
+        [now],
+        |r| Ok(Delivery {
+            watch:r.get(0)?, message_id:r.get(1)?, time_ms:r.get(2)?, channel:r.get(3)?,
+            hook:r.get(4)?, attempt:r.get(5)?, token:r.get(6)?,failures:r.get(7)?,require_ack:r.get(8)?,
+        }),
+    ).optional()?;
+    if let Some(delivery) = &delivery {
+        tx.execute(
+            "UPDATE delivery SET due_ms=?3,try_token=?4 WHERE watch=?1 AND message_id=?2",
+            params![
+                delivery.watch,
+                delivery.message_id,
+                now + DELIVERY_LEASE_MS,
+                delivery.token
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(delivery)
+}
+
+fn post(delivery: &Delivery) -> std::result::Result<(), String> {
+    if !active_hook(&delivery.hook) {
+        return Err("Invalid T3 webhook configuration".into());
+    }
+    // curl reads its URL and data from a pipe, so the webhook bearer URL does not appear
+    // in process arguments. Disable the user's curl config and redirects.
+    let mut curl = Command::new("/usr/bin/curl")
+        .args([
+            "--disable",
+            "--config",
+            "-",
+            "--proto",
+            "=https",
+            "--silent",
+            "--max-time",
+            "10",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            "--header",
+            "Content-Type: application/json",
+            "--request",
+            "POST",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not start T3 webhook delivery")?;
+    let body = delivery
+        .body()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let input = format!("url = \"{}\"\ndata-binary = \"{body}\"\n", delivery.hook);
+    let written = curl
+        .stdin
+        .take()
+        .ok_or("Could not configure T3 webhook delivery")?
+        .write_all(input.as_bytes());
+    let output = curl
+        .wait_with_output()
+        .map_err(|_| "Could not finish T3 webhook delivery")?;
+    if written.is_err() || !output.status.success() {
+        return Err("Could not reach the T3 webhook".into());
+    }
+    let status = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("No HTTP status from the T3 webhook")?;
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(format!("T3 webhook returned HTTP {status}"))
+    }
+}
+
+fn finish(
+    db: &mut Connection,
+    delivery: &Delivery,
+    now: i64,
+    result: std::result::Result<(), String>,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (succeeded, next, error, failures) = match result {
+        Ok(()) => (
+            true,
+            delivery.require_ack.then_some(now + ACK_INTERVAL_MS),
+            None,
+            0,
+        ),
+        Err(error) => {
+            let failures = delivery.failures + 1;
+            let delay_ms = (5_000_i64 << failures.min(8)).min(ACK_INTERVAL_MS);
+            (false, Some(now + delay_ms), Some(error), failures)
+        }
+    };
+    let changed = tx.execute(
+        "UPDATE delivery SET attempts=attempts+?4, due_ms=CASE WHEN acked THEN NULL ELSE ?5 END,
+         error=CASE WHEN acked THEN NULL ELSE ?6 END, failures=?7
+         WHERE watch=?1 AND message_id=?2 AND try_token=?3",
+        params![
+            delivery.watch,
+            delivery.message_id,
+            delivery.token,
+            succeeded,
+            next,
+            error,
+            failures
+        ],
+    )?;
+    if changed > 0 && succeeded {
+        tx.execute(
+            "UPDATE watch SET last_delivered_ms=?2,wakes=wakes+1 WHERE id=?1",
+            params![delivery.watch, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn cycle(db: &mut Connection, reader: &Reader) -> Result<()> {
+    scan_watches(db, reader, now_ms())?;
+    for _ in 0..MAX_POSTS_PER_CYCLE {
+        let Some(delivery) = claim(db, now_ms())? else {
+            break;
+        };
+        let result = post(&delivery);
+        finish(db, &delivery, now_ms(), result)?;
+    }
+    Ok(())
+}
+
+pub fn serve(reader: &Reader, once: bool) -> Result<()> {
+    let mut db = open(&db_path()?)?;
+    if once {
+        return cycle(&mut db, reader);
+    }
+    loop {
+        if let Err(error) = cycle(&mut db, reader) {
+            eprintln!("WhatsApp watcher cycle failed: {error}");
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+    struct Fixture {
+        dir: PathBuf,
+        messages: PathBuf,
+        state: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let serial = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let dir = env::temp_dir().join(format!("wa-watches-{}-{serial}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let messages = dir.join("ChatStorage.sqlite");
+            Connection::open(&messages).unwrap().execute_batch("
+                CREATE TABLE ZWACHATSESSION (Z_PK INTEGER PRIMARY KEY, ZCONTACTJID TEXT, ZPARTNERNAME TEXT);
+                CREATE TABLE ZWAMESSAGE (Z_PK INTEGER PRIMARY KEY, ZCHATSESSION INTEGER, ZMESSAGEDATE REAL, ZTEXT TEXT, ZISFROMME INTEGER);
+                INSERT INTO ZWACHATSESSION VALUES (1, '123@lid', 'Carlos'), (2, '456@g.us', 'Cash Flow');
+            ").unwrap();
+            let state = dir.join("watches.sqlite");
+            Self {
+                dir,
+                messages,
+                state,
+            }
+        }
+
+        fn reader(&self) -> Reader<'_> {
+            Reader {
+                database: &self.messages,
+                command: None,
+            }
+        }
+
+        fn args(&self) -> Value {
+            json!({
+                "t3Thread":{"environmentId":"test-environment","threadId":"test-thread"},
+                "kind":"dm","target":{"userId":"123@lid"},
+                "sinceTs":"1790000000","requireAck":true,
+                "webhookUrl":"https://relay.t3.codes/fixture-webhook"
+            })
+        }
+
+        fn add(&self, id: i64, chat: i64, time: i64, text: &str, own: bool) {
+            Connection::open(&self.messages)
+                .unwrap()
+                .execute(
+                    "INSERT INTO ZWAMESSAGE VALUES (?1,?2,?3,?4,?5)",
+                    params![id, chat, time as f64 / 1000.0 - APPLE_EPOCH, text, own],
+                )
+                .unwrap();
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn scans_only_the_exact_chat_replays_late_rows_and_does_not_store_bodies() {
+        let fixture = Fixture::new();
+        let now = 1_790_000_000_000;
+        let mut db = open(&fixture.state).unwrap();
+        let mut args = fixture.args();
+        let watch = create(&mut db, &fixture.reader(), &args, now).unwrap();
+        assert!(watch.to_string().find("fixture-webhook").is_none());
+        args.as_object_mut().unwrap().remove("webhookUrl");
+        assert_eq!(
+            watch["id"],
+            create(&mut db, &fixture.reader(), &args, now).unwrap()["id"]
+        );
+
+        fixture.add(1, 1, now - 1_000, "historical", false);
+        fixture.add(2, 2, now + 3_000, "other group", false);
+        fixture.add(3, 1, now + 2_000, "private inbound text", false);
+        fixture.add(4, 1, now + 3_000, "Soy el agente de IA de Santiago.", true);
+        fixture.add(5, 1, now + 2_000, "manual reply at same timestamp", true);
+
+        scan_watches(&mut db, &fixture.reader(), now + 4_000).unwrap();
+        let first = claim(&mut db, now + 4_000).unwrap().unwrap();
+        assert_eq!(first.message_id, 3);
+        assert_eq!(first.body()["key"], "123@lid:3");
+        assert_eq!(first.body()["latestTs"], "1790000002.000");
+        assert!(!first.body().to_string().contains("private inbound text"));
+        finish(&mut db, &first, now + 4_000, Ok(())).unwrap();
+        let same_time = claim(&mut db, now + 4_000).unwrap().unwrap();
+        assert_eq!(same_time.message_id, 5);
+        finish(&mut db, &same_time, now + 4_000, Ok(())).unwrap();
+        assert!(claim(&mut db, now + 4_000).unwrap().is_none());
+
+        // A restart sees a late sync within the replay window without re-enqueuing known IDs.
+        drop(db);
+        fixture.add(6, 1, now + 1_000, "late sync", false);
+        let mut db = open(&fixture.state).unwrap();
+        scan_watches(&mut db, &fixture.reader(), now + 5_000).unwrap();
+        let late = claim(&mut db, now + 5_000).unwrap().unwrap();
+        assert_eq!(late.message_id, 6);
+        assert!(claim(&mut db, now + 5_000).unwrap().is_none());
+        let rows = list(&db, Some(("test-environment", "test-thread")), now).unwrap();
+        assert_eq!(rows[0]["wakes"], 2);
+        assert!(rows[0]["lastOkAt"].is_string());
+        assert_eq!(rows[0]["lastError"], Value::Null);
+        assert!(
+            list(&db, Some(("wrong-environment", "test-thread")), now)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn delivery_keeps_the_same_key_on_http_failure_and_ack_stops_a_claimed_retry() {
+        let fixture = Fixture::new();
+        let now = 1_790_000_000_000;
+        let mut db = open(&fixture.state).unwrap();
+        let watch = create(&mut db, &fixture.reader(), &fixture.args(), now).unwrap();
+        let id = watch["id"].as_str().unwrap();
+        fixture.add(1, 1, now + 1_000, "first", false);
+
+        scan_watches(&mut db, &fixture.reader(), now + 2_000).unwrap();
+        let first = claim(&mut db, now + 2_000).unwrap().unwrap();
+        assert!(claim(&mut db, now + 2_000).unwrap().is_none());
+        finish(
+            &mut db,
+            &first,
+            now + 2_000,
+            Err("T3 webhook returned HTTP 503".into()),
+        )
+        .unwrap();
+        let retry = claim(&mut db, now + 12_000).unwrap().unwrap();
+        assert_eq!(first.body()["deliveryKey"], retry.body()["deliveryKey"]);
+        finish(&mut db, &retry, now + 12_000, Ok(())).unwrap();
+        let resend_at = now + 12_000 + ACK_INTERVAL_MS;
+        let resend = claim(&mut db, resend_at).unwrap().unwrap();
+        assert_ne!(retry.body()["deliveryKey"], resend.body()["deliveryKey"]);
+        let result = ack(&mut db, id, &json!(["123@lid:1", "wrong@lid:1"])).unwrap();
+        assert_eq!(
+            result,
+            json!({"acked":["123@lid:1"],"unknown":["wrong@lid:1"]})
+        );
+        finish(&mut db, &resend, resend_at, Ok(())).unwrap();
+        assert!(
+            claim(&mut db, resend_at + ACK_INTERVAL_MS)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(list(&db, None, now).unwrap()[0]["errorCount"], 0);
+    }
+}

@@ -4,8 +4,8 @@ A small Rust MCP server that reads the local **WhatsApp Desktop database on macO
 Find chats and read or search messages without screenshots or UI automation. An
 optional, separately paired Go helper can send text through a WhatsApp linked device.
 
-The reader is one synchronous process with two direct dependencies (`rusqlite`
-and `serde_json`). SQLite is bundled into the executable. The optional send
+The reader uses two direct dependencies (`rusqlite` and `serde_json`).
+SQLite is bundled into the executable. The optional send
 helper uses [whatsmeow](https://github.com/tulir/whatsmeow) and stores a separate
 linked-device session locally. Neither component opens a network listener.
 This is an independent project, not affiliated with or supported by WhatsApp/Meta.
@@ -58,7 +58,7 @@ command = "/absolute/path/to/whatsapp-mcp"
 If routing through Executor, register the same binary as a local stdio server.
 Prefer `spawnPerCall: true` so the process can exit between requests. Avoid also
 registering it directly in every client: duplicate registrations start duplicate
-processes. There is no separate daemon to install.
+processes. Watches use a separate background mode of the same executable.
 
 ## Tools
 
@@ -81,6 +81,57 @@ Message text is limited to 2,000 Unicode characters at the SQL projection; a
 from seconds since 2001 into UTC. Matching uses SQLite LIKE (ASCII case folding,
 not full Unicode case folding); `%` and `_` are treated literally. No media
 loading, contact enrichment, media sending, deleting, or read receipts are implemented.
+
+## Watch a WhatsApp conversation
+
+Create a T3 webhook scheduled task bound to the thread that should receive the
+wake. Configure its replay key as `{{body.deliveryKey}}`. Then use the watcher
+tools and run `whatsapp-mcp --watch-service` under a persistent supervisor.
+The service and MCP process must use the same local watch database. Watches
+continue while their T3 thread is settled.
+
+| Tool | Arguments |
+| --- | --- |
+| `watches.create` | `t3Thread: {environmentId, threadId}`, `kind`, `target`, `webhookUrl`; optional `sinceTs`, `requireAck`, `expiresAt`, `label` |
+| `watches.list` | Optional `t3Thread: {environmentId, threadId}` |
+| `watches.ack` | `id` and 1–100 `keys` |
+| `watches.delete` | `id` |
+
+Use `kind: "dm"` with `target: {userId: "<direct-chat JID>"}`, or
+`kind: "conversation"` with `target: {channel: "<chat JID>"}`. Both require
+the exact JID from `find_chats`. New watches require the private HTTPS
+webhook URL on `relay.t3.codes`. Creating the same active watch again
+preserves its position and allows the URL to be omitted. `sinceTs` uses
+Unix epoch seconds as a decimal string. An omitted value starts in the
+current second.
+
+The worker checks the local Desktop database every ten seconds and catches
+up from the saved position after restart. It also looks back five minutes
+from the newest observed chat timestamp for messages that sync out of order.
+It does not require a separately linked sending device. WhatsApp Desktop
+must continue to sync the watched chats. Own messages carrying the agent's
+signature are skipped.
+
+The webhook body is `{source, watchId, channel, key, messageId, latestTs,
+attempt, deliveryKey}`. It contains no message bodies. Use `read_messages`
+for the relevant chat. Acknowledge the `key` only after handling the message.
+With `requireAck: true`, unacknowledged deliveries retry every 30 minutes,
+up to 48 times. A transport failure retries with the same delivery key;
+an acknowledgment retry uses a new one. `watches.list` returns
+`{watches: [...]}`, including `lastOkAt`, `lastEventAt`, `lastDeliveredAt`,
+`lastError` and `errorCount`.
+
+Watch state defaults to
+`~/Library/Application Support/whatsapp-mcp/watches.sqlite`. Set
+`WHATSAPP_WATCH_DB` to override it. The file is private and contains webhook
+credentials. The MCP never shows a stored webhook URL. The worker uses
+macOS's `/usr/bin/curl` to send webhook requests.
+
+To keep an existing signed reader and its privacy grant, install this
+executable as a separate companion and set `WHATSAPP_WATCH_READER` to the
+absolute path of the existing stdio reader or its native launcher in both
+the companion MCP and the supervised worker. The companion proxies the
+original tools to that reader.
 
 ## Enable sending
 
