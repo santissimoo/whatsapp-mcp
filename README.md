@@ -90,6 +90,10 @@ tools and run `whatsapp-mcp --watch-service` under a persistent supervisor.
 The service and MCP process must use the same local watch database. Watches
 continue while their T3 thread is settled.
 
+For an existing Executor installation, start the MCP companion with
+`--executor-paths` to retain the original `queries.*` and `mutations.*` paths.
+The watcher tools appear at `watches.*` alongside those paths.
+
 | Tool | Arguments |
 | --- | --- |
 | `watches.create` | `t3Thread: {environmentId, threadId}`, `kind`, `target`, `webhookUrl`; optional `sinceTs`, `requireAck`, `expiresAt`, `label` |

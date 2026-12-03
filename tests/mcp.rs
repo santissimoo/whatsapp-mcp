@@ -32,7 +32,11 @@ impl Fixture {
         Self { dir, db }
     }
     fn run(&self, requests: &[Value]) -> Vec<Value> {
+        self.run_with_args(&[], requests)
+    }
+    fn run_with_args(&self, args: &[&str], requests: &[Value]) -> Vec<Value> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_whatsapp-mcp"))
+            .args(args)
             .env("WHATSAPP_CHAT_DB", &self.db)
             .env("WHATSAPP_WATCH_DB", self.dir.join("watches.sqlite"))
             .stdin(Stdio::piped())
@@ -87,6 +91,29 @@ fn protocol_and_errors() {
         r[3]["result"]["structuredContent"]["error"],
         "recipient_jid must be an exact chat JID from find_chats"
     );
+}
+
+#[test]
+fn executor_paths_keep_legacy_tools_and_expose_watches() {
+    let f = Fixture::new();
+    let result = f.run_with_args(
+        &["--executor-paths"],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"queries.find_chats"}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"find_chats"}}),
+        ],
+    );
+    let tools = result[0]["result"]["tools"].as_array().unwrap();
+    let names: Vec<_> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"queries.find_chats"));
+    assert!(names.contains(&"mutations.send_message"));
+    assert!(names.contains(&"watches.list"));
+    assert_eq!(result[1]["result"]["structuredContent"]["count"], 2);
+    assert_eq!(result[1]["result"], result[2]["result"]);
 }
 
 #[test]
