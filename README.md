@@ -118,6 +118,11 @@ database, watch health reports when the Desktop process is closed. The
 service can still deliver queued messages and catch up after Desktop syncs.
 Own messages carrying the agent's signature are skipped.
 
+When Desktop is closed, the service also sends a metadata-only
+`whatsapp-health` wake to one active watch's T3 task. The task can use Codex
+computer use to reopen the existing Desktop session. The worker retries
+while Desktop stays closed, preserving its chat cursors and pending wakes.
+
 The webhook body is `{source, watchId, channel, key, messageId, latestTs,
 attempt, deliveryKey}`. It contains no message bodies. Use `read_messages`
 for the relevant chat. Acknowledge the `key` only after handling the message.

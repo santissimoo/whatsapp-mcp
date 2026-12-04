@@ -20,6 +20,7 @@ const ACK_INTERVAL_MS: i64 = 30 * 60 * 1000;
 const DELIVERY_LEASE_MS: i64 = 30 * 1000;
 const MAX_RESENDS: i64 = 48;
 const MAX_POSTS_PER_CYCLE: usize = 20;
+const DESKTOP_CLOSED_ERROR: &str = "WhatsApp Desktop is closed; incoming messages are not syncing";
 
 const SCHEMA: &str = "
     PRAGMA foreign_keys=ON;
@@ -57,6 +58,12 @@ const SCHEMA: &str = "
         PRIMARY KEY (watch, message_id)
     );
     CREATE INDEX IF NOT EXISTS delivery_due ON delivery(due_ms) WHERE due_ms IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS desktop_recovery (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        first_ms INTEGER NOT NULL,
+        due_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0
+    );
 ";
 
 fn now_ms() -> i64 {
@@ -336,7 +343,7 @@ fn ack(db: &mut Connection, id: &str, keys: &Value) -> Result<Value> {
         .as_array()
         .filter(|keys| (1..=100).contains(&keys.len()))
         .ok_or("keys must contain 1–100 wake keys")?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let channel = tx
         .query_row("SELECT channel FROM watch WHERE id=?1", [id], |r| {
             r.get::<_, String>(0)
@@ -566,7 +573,11 @@ fn claim(db: &mut Connection, now: i64) -> Result<Option<Delivery>> {
 }
 
 fn post(delivery: &Delivery) -> std::result::Result<(), String> {
-    if !active_hook(&delivery.hook) {
+    post_to_t3(&delivery.hook, &delivery.body())
+}
+
+fn post_to_t3(hook: &str, payload: &Value) -> std::result::Result<(), String> {
+    if !active_hook(hook) {
         return Err("Invalid T3 webhook configuration".into());
     }
     // curl reads its URL and data from a pipe, so the webhook bearer URL does not appear
@@ -595,12 +606,11 @@ fn post(delivery: &Delivery) -> std::result::Result<(), String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "Could not start T3 webhook delivery")?;
-    let body = delivery
-        .body()
+    let body = payload
         .to_string()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let input = format!("url = \"{}\"\ndata-binary = \"{body}\"\n", delivery.hook);
+    let input = format!("url = \"{hook}\"\ndata-binary = \"{body}\"\n");
     let written = curl
         .stdin
         .take()
@@ -668,7 +678,14 @@ fn finish(
 }
 
 fn cycle(db: &mut Connection, reader: &Reader) -> Result<()> {
-    scan_watches(db, reader, now_ms(), desktop_source_error(reader))?;
+    let source_error = desktop_source_error(reader);
+    let now = now_ms();
+    scan_watches(db, reader, now, source_error)?;
+    if source_error == Some(DESKTOP_CLOSED_ERROR) {
+        request_desktop_recovery(db, now)?;
+    } else if source_error.is_none() {
+        db.execute("DELETE FROM desktop_recovery", [])?;
+    }
     for _ in 0..MAX_POSTS_PER_CYCLE {
         let Some(delivery) = claim(db, now_ms())? else {
             break;
@@ -676,6 +693,55 @@ fn cycle(db: &mut Connection, reader: &Reader) -> Result<()> {
         let result = post(&delivery);
         finish(db, &delivery, now_ms(), result)?;
     }
+    Ok(())
+}
+
+fn request_desktop_recovery(db: &Connection, now: i64) -> Result<()> {
+    let destination = db
+        .query_row(
+            "SELECT id, channel, hook FROM watch WHERE hook IS NOT NULL ORDER BY rowid LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((watch, channel, hook)) = destination else {
+        return Ok(());
+    };
+    db.execute(
+        "INSERT OR IGNORE INTO desktop_recovery (id, first_ms, due_ms) VALUES (1,?1,?1)",
+        [now],
+    )?;
+    let claimed = db
+        .query_row(
+            "UPDATE desktop_recovery SET due_ms=?2 WHERE id=1 AND due_ms<=?1 RETURNING first_ms,attempts",
+            params![now, now + DELIVERY_LEASE_MS],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let Some((first, attempt)) = claimed else {
+        return Ok(());
+    };
+    let delivered = post_to_t3(
+        &hook,
+        &json!({
+            "source": "whatsapp-health",
+            "watchId": watch,
+            "channel": channel,
+            "deliveryKey": format!("desktop-recovery:{first}:{attempt}"),
+        }),
+    )
+    .is_ok();
+    let delay = if delivered { ACK_INTERVAL_MS } else { 60_000 };
+    db.execute(
+        "UPDATE desktop_recovery SET due_ms=?2,attempts=attempts+?3 WHERE id=1 AND first_ms=?1",
+        params![first, now_ms() + delay, delivered],
+    )?;
     Ok(())
 }
 
@@ -696,7 +762,7 @@ fn desktop_source_error(reader: &Reader) -> Option<&'static str> {
         .and_then(|status| status.code())
     {
         Some(0) => None,
-        Some(1) => Some("WhatsApp Desktop is closed; incoming messages are not syncing"),
+        Some(1) => Some(DESKTOP_CLOSED_ERROR),
         _ => Some("Could not check whether WhatsApp Desktop is running"),
     }
 }
