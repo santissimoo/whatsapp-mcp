@@ -398,7 +398,12 @@ struct Watch {
     high_ms: i64,
 }
 
-fn scan_watches(db: &mut Connection, reader: &Reader, now: i64) -> Result<()> {
+fn scan_watches(
+    db: &mut Connection,
+    reader: &Reader,
+    now: i64,
+    source_error: Option<&str>,
+) -> Result<()> {
     db.execute(
         "UPDATE watch SET hook=NULL WHERE expires_ms <= ?1 AND hook IS NOT NULL",
         [now],
@@ -432,9 +437,10 @@ fn scan_watches(db: &mut Connection, reader: &Reader, now: i64) -> Result<()> {
                     )?;
                 }
                 tx.execute(
-                    "UPDATE watch SET high_ms=MAX(high_ms,?2), last_ok_ms=?3, scan_error=NULL,
+                    "UPDATE watch SET high_ms=MAX(high_ms,?2),
+                     last_ok_ms=CASE WHEN ?5 IS NULL THEN ?3 ELSE last_ok_ms END, scan_error=?5,
                      last_event_ms=CASE WHEN ?4 THEN ?3 ELSE last_event_ms END WHERE id=?1",
-                    params![watch.id, high_ms, now, inserted > 0],
+                    params![watch.id, high_ms, now, inserted > 0, source_error],
                 )?;
                 tx.commit()?;
             }
@@ -662,7 +668,7 @@ fn finish(
 }
 
 fn cycle(db: &mut Connection, reader: &Reader) -> Result<()> {
-    scan_watches(db, reader, now_ms())?;
+    scan_watches(db, reader, now_ms(), desktop_source_error(reader))?;
     for _ in 0..MAX_POSTS_PER_CYCLE {
         let Some(delivery) = claim(db, now_ms())? else {
             break;
@@ -671,6 +677,28 @@ fn cycle(db: &mut Connection, reader: &Reader) -> Result<()> {
         finish(db, &delivery, now_ms(), result)?;
     }
     Ok(())
+}
+
+fn desktop_source_error(reader: &Reader) -> Option<&'static str> {
+    if !cfg!(target_os = "macos")
+        || !reader.database.ends_with(
+            "Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite",
+        )
+    {
+        return None;
+    }
+    match Command::new("/usr/bin/pgrep")
+        .args(["-x", "WhatsApp"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()
+        .and_then(|status| status.code())
+    {
+        Some(0) => None,
+        Some(1) => Some("WhatsApp Desktop is closed; incoming messages are not syncing"),
+        _ => Some("Could not check whether WhatsApp Desktop is running"),
+    }
 }
 
 pub fn serve(reader: &Reader, once: bool) -> Result<()> {
@@ -771,7 +799,7 @@ mod tests {
         fixture.add(4, 1, now + 3_000, "Soy el agente de IA de Santiago.", true);
         fixture.add(5, 1, now + 2_000, "manual reply at same timestamp", true);
 
-        scan_watches(&mut db, &fixture.reader(), now + 4_000).unwrap();
+        scan_watches(&mut db, &fixture.reader(), now + 4_000, None).unwrap();
         let first = claim(&mut db, now + 4_000).unwrap().unwrap();
         assert_eq!(first.message_id, 3);
         assert_eq!(first.body()["key"], "123@lid:3");
@@ -787,13 +815,19 @@ mod tests {
         drop(db);
         fixture.add(6, 1, now + 1_000, "late sync", false);
         let mut db = open(&fixture.state).unwrap();
-        scan_watches(&mut db, &fixture.reader(), now + 5_000).unwrap();
+        let last_ok = list(&db, None, now).unwrap()[0]["lastOkAt"].clone();
+        let unavailable = "WhatsApp Desktop is closed; incoming messages are not syncing";
+        scan_watches(&mut db, &fixture.reader(), now + 5_000, Some(unavailable)).unwrap();
+        let degraded = &list(&db, None, now).unwrap()[0];
+        assert_eq!(degraded["lastError"], unavailable);
+        assert_eq!(degraded["lastOkAt"], last_ok);
         let late = claim(&mut db, now + 5_000).unwrap().unwrap();
         assert_eq!(late.message_id, 6);
         assert!(claim(&mut db, now + 5_000).unwrap().is_none());
+        scan_watches(&mut db, &fixture.reader(), now + 6_000, None).unwrap();
         let rows = list(&db, Some(("test-environment", "test-thread")), now).unwrap();
         assert_eq!(rows[0]["wakes"], 2);
-        assert!(rows[0]["lastOkAt"].is_string());
+        assert_ne!(rows[0]["lastOkAt"], last_ok);
         assert_eq!(rows[0]["lastError"], Value::Null);
         assert!(
             list(&db, Some(("wrong-environment", "test-thread")), now)
@@ -811,7 +845,7 @@ mod tests {
         let id = watch["id"].as_str().unwrap();
         fixture.add(1, 1, now + 1_000, "first", false);
 
-        scan_watches(&mut db, &fixture.reader(), now + 2_000).unwrap();
+        scan_watches(&mut db, &fixture.reader(), now + 2_000, None).unwrap();
         let first = claim(&mut db, now + 2_000).unwrap().unwrap();
         assert!(claim(&mut db, now + 2_000).unwrap().is_none());
         finish(

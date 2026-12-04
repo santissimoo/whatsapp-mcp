@@ -113,8 +113,10 @@ The worker checks the local Desktop database every ten seconds and catches
 up from the saved position after restart. It also looks back five minutes
 from the newest observed chat timestamp for messages that sync out of order.
 It does not require a separately linked sending device. WhatsApp Desktop
-must continue to sync the watched chats. Own messages carrying the agent's
-signature are skipped.
+must continue to sync the watched chats. For the default macOS Desktop
+database, watch health reports when the Desktop process is closed. The
+service can still deliver queued messages and catch up after Desktop syncs.
+Own messages carrying the agent's signature are skipped.
 
 The webhook body is `{source, watchId, channel, key, messageId, latestTs,
 attempt, deliveryKey}`. It contains no message bodies. Use `read_messages`
