@@ -59,7 +59,7 @@ fn tools() -> Value {
     Value::Array(definitions.into_iter().chain(watches::definitions()).map(|(name, description, mut props, required)| {
         if matches!(name, "find_chats" | "read_messages" | "search_messages") { props.as_object_mut().unwrap().extend(page.as_object().unwrap().clone()); }
         json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false},
-            "annotations":{"readOnlyHint":!matches!(name,"send_message"|"watches.create"|"watches.ack"|"watches.delete"),"destructiveHint":name == "watches.delete","openWorldHint":matches!(name,"send_message"|"watches.create")}})
+            "annotations":{"readOnlyHint":!matches!(name,"send_message"|"watches.create"|"watches.subscribe"|"watches.ack"|"watches.delete"),"destructiveHint":name == "watches.delete","openWorldHint":matches!(name,"send_message"|"watches.create"|"watches.subscribe")}})
     }).collect())
 }
 

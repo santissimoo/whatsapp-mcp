@@ -96,8 +96,10 @@ The watcher tools appear at `watches.*` alongside those paths.
 
 | Tool | Arguments |
 | --- | --- |
-| `watches.create` | `t3Thread: {environmentId, threadId}`, `kind`, `target`, `webhookUrl`; optional `sinceTs`, `requireAck`, `expiresAt`, `label` |
+| `watches.create` | `t3Thread: {environmentId, threadId}`, `kind`, `target`, `webhookUrl`; optional `sinceTs`, `requireAck`, `expiresAt`, `label`, `idempotencyKey` |
 | `watches.list` | Optional `t3Thread: {environmentId, threadId}` |
+| `watches.pending` | `id`, optional `limit` (1–100) |
+| `watches.subscribe` | `id` and 1–50 exact chat JIDs in `channels` |
 | `watches.ack` | `id` and 1–100 `keys` |
 | `watches.delete` | `id` |
 
@@ -107,7 +109,17 @@ the exact JID from `find_chats`. New watches require the private HTTPS
 webhook URL on `relay.t3.codes`. Creating the same active watch again
 preserves its position and allows the URL to be omitted. `sinceTs` uses
 Unix epoch seconds as a decimal string. An omitted value starts in the
-current second.
+current second. A create with an optional idempotency key returns the watch
+with `created: true` on initial creation and `created: false` on retry.
+The key is bound to the kind, primary chat, T3 thread and acknowledgment
+setting; reuse for a different request is refused. The key is removed when
+the watch is deleted. Legacy creates without a key keep their previous behavior.
+
+`watches.subscribe` adds explicitly named, visible chats to an active watch.
+Each added chat begins in the current second and has its own replay cursor.
+The primary `target` remains available for existing callers; `channels` lists
+every subscribed chat. The existing webhook, pending deliveries, and cursors
+are preserved. Use the actual delivered channel in each wake key.
 
 The worker checks the local Desktop database every ten seconds and catches
 up from the saved position after restart. It also looks back five minutes
@@ -130,7 +142,11 @@ With `requireAck: true`, unacknowledged deliveries retry every 30 minutes,
 up to 48 times. A transport failure retries with the same delivery key;
 an acknowledgment retry uses a new one. `watches.list` returns
 `{watches: [...]}`, including `lastOkAt`, `lastEventAt`, `lastDeliveredAt`,
-`lastError` and `errorCount`.
+`lastError` and `errorCount`. Each watch includes
+`deliveries: {pending, awaitingAck, exhausted, lastAckAt}`. The pending tool
+returns metadata-only open delivery rows with `eventKey`, `state`, `attempts`,
+`nextAttemptAt`, `lastPostedAt` and `exhaustedAt`. Timestamps that predate
+collection are null; the migration retains existing watch IDs and delivery keys.
 
 Watch state defaults to
 `~/Library/Application Support/whatsapp-mcp/watches.sqlite`. Set
