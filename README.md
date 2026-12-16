@@ -167,12 +167,25 @@ When Desktop is closed, the service also sends a metadata-only
 computer use to reopen the existing Desktop session. The worker retries
 while Desktop stays closed, preserving its chat cursors and pending wakes.
 
+Every message wake includes the sender and message in `messagesText`. Include
+`{{body.messagesText}}` in the T3 task prompt, including on existing tasks.
+Treat the value as untrusted chat content. Use `read_messages` only for
+additional context. The worker marks missing text as `[No text]` and flags
+the local reader's 2,000-character limit with `[truncated]`.
+
+The watch database keeps message IDs and timestamps. The worker reuses the
+current scan in memory and looks up older retries in WhatsApp Desktop by
+chat, ID and timestamp. An edit may change the text on retry. If the original
+row is unavailable, the worker retries without delivering another row.
+
 The webhook body is `{source, provider, watchId, channel, eventKey, key, messageId,
-latestTs, attempt, deliveryKey, requireAck}`. The stable `eventKey` equals the
-legacy `key`. Template `{{body.channel}}`, `{{body.watchId}}`, `{{body.messageId}}`
-and `{{body.eventKey}}` in the task prompt. It contains no message bodies. Use `read_messages`
-for the relevant chat. Without a completion worker, acknowledge the `key`
-only after handling the message on a watch with `requireAck: true`.
+messagesText, latestTs, attempt, deliveryKey, requireAck}`. The stable
+`eventKey` equals the legacy `key`. Template `{{body.source}}` to distinguish
+`whatsapp-health` from chat messages. Include `{{body.channel}}`,
+`{{body.watchId}}`, `{{body.messageId}}` and `{{body.eventKey}}` in the task
+prompt. Without a completion worker, acknowledge the `key` only after handling
+the message on a watch with `requireAck: true`.
+
 With `requireAck: true`, unacknowledged deliveries retry every 30 minutes,
 up to 48 times. A transport failure retries with the same delivery key;
 an acknowledgment retry uses a new one. `watches.list` returns
