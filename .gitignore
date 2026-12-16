@@ -6,3 +6,6 @@ __pycache__/
 *.sqlite*
 *.db*
 .DS_Store
+
+/executor-app/node_modules/
+/executor-app/bun.lock

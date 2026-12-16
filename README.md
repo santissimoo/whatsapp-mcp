@@ -34,7 +34,39 @@ The database defaults to:
 expanded inside configuration strings). WhatsApp Desktop must already be logged
 in. The server only sees data retained and synchronized on this Mac.
 
-## MCP setup
+## Use with Executor and T3
+
+Connect your agents to [Executor](https://executor.sh) once with
+`executor mcp`. Use the local reader on the Mac running WhatsApp Desktop.
+Run `whatsapp-mcp --watch-service` under a supervisor for reply watches.
+Reading and watching work without pairing a sender.
+
+If your Executor installation supports local stdio, register the absolute
+binary path with `--executor-paths`. If you already have an authenticated
+stdio-to-HTTP bridge, point it at that same command. The included
+[Executor app](executor-app) expects the bridge on
+`http://127.0.0.1:4320/whatsapp/mcp` with bearer authentication. The Rust
+binary itself does not open a port. Keep the endpoint on loopback.
+
+For the HTTP option, run `executor apps framework` and match the exact
+`apps` dependency in `executor-app/package.json`. Create the app once,
+then deploy with the returned ID. Connect the bridge key through Executor's
+account form. Never put the key in chat or shell arguments.
+
+```sh
+executor apps create --name "WhatsApp" --files executor-app
+executor apps deploy --app <app-id> --files executor-app
+```
+
+Verify `queries.whatsapp_status` and resolve the chat with
+`queries.find_chats`. Follow [watch setup](#watch-a-whatsapp-conversation)
+and set `requireAck: true` for retryable delivery. The
+[optional T3 completion worker](https://github.com/santissimoo/imessage-mcp/tree/executor-watch-setup/t3-acks)
+handles ordinary updates through Executor without asking the agent to call
+`watches.ack`. It needs the account ID for the HTTP app. A required reply
+still needs confirmation from the sending service.
+
+## Direct MCP setup
 
 Use the absolute path to your installed binary:
 
@@ -135,9 +167,12 @@ When Desktop is closed, the service also sends a metadata-only
 computer use to reopen the existing Desktop session. The worker retries
 while Desktop stays closed, preserving its chat cursors and pending wakes.
 
-The webhook body is `{source, watchId, channel, key, messageId, latestTs,
-attempt, deliveryKey}`. It contains no message bodies. Use `read_messages`
-for the relevant chat. Acknowledge the `key` only after handling the message.
+The webhook body is `{source, provider, watchId, channel, eventKey, key, messageId,
+latestTs, attempt, deliveryKey, requireAck}`. The stable `eventKey` equals the
+legacy `key`. Template `{{body.channel}}`, `{{body.watchId}}`, `{{body.messageId}}`
+and `{{body.eventKey}}` in the task prompt. It contains no message bodies. Use `read_messages`
+for the relevant chat. Without a completion worker, acknowledge the `key`
+only after handling the message on a watch with `requireAck: true`.
 With `requireAck: true`, unacknowledged deliveries retry every 30 minutes,
 up to 48 times. A transport failure retries with the same delivery key;
 an acknowledgment retry uses a new one. `watches.list` returns

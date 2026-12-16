@@ -156,7 +156,7 @@ pub fn definitions() -> [(&'static str, &'static str, Value, Vec<&'static str>);
     [
         (
             "watches.create",
-            "Wake a T3 thread for new WhatsApp messages. Use a chat JID from find_chats. A T3 webhook URL is required for new watches.",
+            "Wake a T3 thread for new WhatsApp messages. Use a chat JID from find_chats. New watches need a T3 webhook. Set requireAck:true for retries until a completion worker or the receiving agent calls watches.ack. Use body.deliveryKey for webhook deduplication.",
             json!({
                 "t3Thread":thread,"kind":{"type":"string","enum":["dm","conversation"]},
                 "target":{"type":"object","properties":{"channel":string,"userId":string},"additionalProperties":false},
@@ -563,10 +563,10 @@ fn pending(db: &Connection, id: &str, limit: &Value) -> Result<Value> {
             .filter(|n| (1..=100).contains(n))
             .ok_or("limit must be 1–100")?
     };
-    if !db
+    if db
         .query_row("SELECT 1 FROM watch WHERE id=?1", [id], |_| Ok(()))
         .optional()?
-        .is_some()
+        .is_none()
     {
         return Err("no such watch".into());
     }
@@ -803,7 +803,8 @@ impl Delivery {
     fn body(&self) -> Value {
         let key = format!("{}:{}", self.channel, self.message_id);
         json!({
-            "source":"whatsapp","watchId":self.watch,"channel":self.channel,"key":key,
+            "source":"whatsapp","provider":"whatsapp","watchId":self.watch,"channel":self.channel,
+            "key":key,"eventKey":key,"requireAck":self.require_ack,
             "messageId":self.message_id,"latestTs":format!("{}.{:03}",self.time_ms / 1000,self.time_ms % 1000),
             "attempt":self.attempt,"deliveryKey":format!("{}:{key}:{}",self.watch,self.attempt)
         })
