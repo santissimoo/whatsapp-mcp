@@ -1,8 +1,8 @@
 [package]
 name = "whatsapp-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Small read-only MCP server for the WhatsApp macOS database"
+description = "Local MCP server for WhatsApp Desktop on macOS with durable T3 watches and optional sending"
 license = "MIT"
 repository = "https://github.com/santissimoo/whatsapp-mcp"
 

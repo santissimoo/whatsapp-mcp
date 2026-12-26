@@ -1,3 +1,4 @@
+mod http;
 mod reader;
 mod send;
 mod store;
@@ -139,7 +140,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "whatsapp-mcp [--status | --version | --watch-service | --watch-once | --executor-paths]\nDefault: MCP over stdin/stdout. WHATSAPP_CHAT_DB overrides the local database path."
+            "whatsapp-mcp [--status | --version | --serve | --watch-service | --watch-once | --executor-paths]\nDefault: MCP over stdin/stdout. WHATSAPP_CHAT_DB overrides the local database path.\n--serve: authenticated HTTP on 127.0.0.1:4320/whatsapp/mcp (WHATSAPP_MCP_PORT, WHATSAPP_MCP_TOKEN_FILE).\n--watch-service: deliver T3 events from the shared watch database (WHATSAPP_WATCH_DB)."
         );
         return Ok(());
     }
@@ -155,6 +156,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let reader = reader::Reader::new(&path)?;
     let executor_paths = match args.as_slice() {
+        [arg] if arg == "--serve" => return Ok(http::serve(path)?),
         [arg] if arg == "--status" => {
             println!("{}", reader.read("whatsapp_status", &json!({}))?);
             return Ok(());
@@ -165,7 +167,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         [arg] if arg == "--executor-paths" => true,
         [] => false,
         _ => return Err(
-            "Expected --status, --version, --watch-service, --watch-once, --executor-paths, --help, or no arguments"
+            "Expected --serve, --status, --version, --watch-service, --watch-once, --executor-paths, --help, or no arguments"
                 .into(),
         ),
     };

@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rusqlite",
  "serde_json",

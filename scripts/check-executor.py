@@ -41,7 +41,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", default="http://127.0.0.1:4320/whatsapp/mcp")
     parser.add_argument("--key-file", type=Path, required=True)
+    parser.add_argument("--legacy-paths", action="store_true", help="Use a bridge without --executor-paths")
     args = parser.parse_args()
+    prefix = "" if args.legacy_paths else "queries."
     # Keep the credential on this Mac and prohibit redirects to other destinations.
     from urllib.parse import urlparse
     parsed = urlparse(args.url)
@@ -55,16 +57,16 @@ def main():
     token = args.key_file.read_text().strip()
     if not token:
         raise ValueError("Empty bridge key")
-    status = call(args.url, token, "whatsapp_status", {})
+    status = call(args.url, token, prefix + "whatsapp_status", {})
     if status.get("accessible") is not True or status.get("schema_error"):
         print("FAIL: background bridge cannot read the WhatsApp database. "
               "Check the installed helper's macOS privacy grant and signing identity.")
         return 1
-    chats = call(args.url, token, "find_chats", {"limit": 1})
+    chats = call(args.url, token, prefix + "find_chats", {"limit": 1})
     if chats.get("error"):
         raise ValueError("Chat query failed")
     if chats.get("chats"):
-        messages = call(args.url, token, "read_messages",
+        messages = call(args.url, token, prefix + "read_messages",
                         {"chat_id": chats["chats"][0]["id"], "limit": 1})
         if messages.get("error"):
             raise ValueError("Message query failed")

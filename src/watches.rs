@@ -744,14 +744,12 @@ fn signed_agent_message(message: &Value) -> bool {
         return false;
     }
     let text = message["text"].as_str().unwrap_or_default().to_lowercase();
-    [
-        "agente de ia de santiago",
-        "agente de ia de santi",
-        "santi's agent",
-        "santiago's agent",
-    ]
-    .iter()
-    .any(|signature| text.contains(signature))
+    let last_line = text.trim_end().lines().last().unwrap_or_default();
+    (last_line.starts_with("— ")
+        && (last_line.ends_with(", ai agent")
+            || last_line.ends_with("'s agent")
+            || last_line.ends_with("’s agent")))
+        || text.starts_with("soy el agente de ia de ")
 }
 
 fn message_time_ms(row: &Value) -> Option<i64> {
@@ -1235,7 +1233,7 @@ mod tests {
             "The rooftop is booked for Friday at 6.",
             false,
         );
-        fixture.add(4, 1, now + 3_000, "Soy el agente de IA de Santiago.", true);
+        fixture.add(4, 1, now + 3_000, "Soy el agente de IA de Alex.", true);
         fixture.add(5, 1, now + 2_000, "manual reply at same timestamp", true);
 
         let inline = scan_watches(&mut db, &fixture.reader(), now + 4_000, None).unwrap();

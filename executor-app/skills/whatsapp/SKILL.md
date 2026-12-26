@@ -15,15 +15,19 @@ replay key to `{{body.deliveryKey}}`. Include `{{body.source}}`, `{{body.watchId
 Update existing task prompts in place. A `whatsapp-health` wake has no chat
 message and needs no message acknowledgment.
 
-Pass the private URL to `watches.create`
-with the exact target, thread and `requireAck: true`. Check the returned ID
-and `watches.list`. The local watch service must be running.
+Pass `{accountId, input}` to the Executor tools. For `watches.create`, put the
+private `webhookUrl`, `t3Thread: {environmentId, threadId}`, `requireAck: true`
+and a stable `idempotencyKey` in `input`. Use `kind: "conversation"` with
+`target: {channel: chatJid}`. Check the returned ID, `hasWebhook`, `enabled`
+and `lastOkAt` in `watches.list`. The local watch service must be running.
 
 Handle a given watchId and eventKey once, even if the deliveryKey changes.
 If the owner configured the T3 completion worker, leave acknowledgment to it.
 Otherwise call `watches.ack` with that watch ID and event key after handling
 the event.
 
-Only send on explicit authorization for the recipient and content. A server
+Only send on explicit authorization for the recipient and content. For a
+watched chat, include a separate `— <tool>, AI agent` signature line on
+automated replies to avoid triggering another wake. A server
 receipt confirms acceptance. If the outcome is uncertain, inspect the chat
 before considering another send.
