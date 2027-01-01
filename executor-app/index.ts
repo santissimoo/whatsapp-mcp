@@ -1,16 +1,7 @@
-import { accountRouter, defineApp, defineProvider, object, router, secrets, string } from "apps";
-import { mcpHealth, mcpRouter } from "apps/mcp";
-
-const url = "http://127.0.0.1:4320/whatsapp/mcp";
-const headers = (token: string) => ({ Authorization: "Bearer " + token });
-
-const provider = defineProvider({
-  name: "WhatsApp Desktop",
-  auth: {
-    apiKey: secrets({ label: "Local bridge key", fields: object({ token: string({ minLength: 1 }) }) }),
-  },
-  health: (check) => mcpHealth(check, { url, headers: headers(check.account.fields.token) }),
-});
+import { accountRouter, defineApp, router } from "apps";
+import { mcpRouter } from "apps/mcp";
+import { headers, url } from "./connection";
+import { provider } from "./provider";
 
 export default defineApp(
   { user: { accounts: { service: provider.many() } } },

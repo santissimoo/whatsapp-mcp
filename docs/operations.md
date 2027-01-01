@@ -60,6 +60,15 @@ with a health check. Preserve the installed provider definition, account binding
 and app ID when updating a bridge. Replacing the provider can disconnect the
 saved account. The endpoint, bearer header, and eleven tool paths are shared.
 
+For a legacy installation, stage a copy of `executor-app` outside Git. Keep
+the installed app's trusted `provider.ts` in that copy, exporting the existing
+`provider`. Keep `connection.ts` and `index.ts` from this version. The latter
+uses `accountRouter` and `mcpRouter` with explicit query and mutation kinds.
+Do not copy an old `accountOperations` entry point or its SDK-only manifest.
+Check the exact framework release on the target host and typecheck the staged
+app with that release before deployment. Leave an unavailable installation
+in place until its authenticated local bridge and signed reader are ready.
+
 Older instructions assume every webhook includes `messagesText`. New watches
 default to metadata only. Keep the text permission explicit, and check
 `includeMessageText` and `expiresAt` before relying on a webhook template.
