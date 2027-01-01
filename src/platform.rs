@@ -133,7 +133,11 @@ impl<'a> Host<'a> {
                 if !helper.is_absolute() {
                     return Err("WHATSAPP_SEND_HELPER must be an absolute path".into());
                 }
-                process(Command::new(helper).arg(std::str::from_utf8(op)?), &args)
+                let child = match spawn(Command::new(helper).arg(std::str::from_utf8(op)?)) {
+                    Err(e) if op == b"send" => return Ok(json!({"spawn_error":e.to_string()})),
+                    other => other?,
+                };
+                communicate(child, &args)
             }
             b"post" => process(
                 Command::new("/usr/bin/curl").args([
@@ -162,11 +166,18 @@ impl<'a> Host<'a> {
 }
 
 fn process(command: &mut Command, input: &Value) -> Result<Value> {
-    let mut child = command
+    communicate(spawn(command)?, input)
+}
+
+fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
+        .spawn()
+}
+
+fn communicate(mut child: std::process::Child, input: &Value) -> Result<Value> {
     let written = child
         .stdin
         .take()

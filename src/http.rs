@@ -114,15 +114,11 @@ impl Response {
         }
     }
 
-    fn core_failure() -> Self {
-        Self::json(
-            "500 Internal Server Error",
-            &serde_json::json!({
-                "jsonrpc":"2.0",
-                "id":null,
-                "error":{"code":-32603,"message":"WhatsApp core failed. Inspect the chat before retrying a send."}
-            }),
-        )
+    fn core_failure(request: &[u8]) -> Self {
+        match crate::core_failure(request) {
+            Some(reply) => Self::json("500 Internal Server Error", &reply),
+            None => Self::empty("500 Internal Server Error"),
+        }
     }
 
     fn json(status: &'static str, body: &Value) -> Self {
@@ -217,7 +213,7 @@ fn respond(request: &Request, body: &mut impl Read, token: &str, database: &Path
         return Response::empty("400 Bad Request");
     }
     let Ok(mut host) = crate::Host::new(database) else {
-        return Response::core_failure();
+        return Response::core_failure(&bytes);
     };
     match host.run("executor", &bytes) {
         Ok(Some(reply)) if reply["error"]["code"] == -32700 => {
@@ -225,7 +221,7 @@ fn respond(request: &Request, body: &mut impl Read, token: &str, database: &Path
         }
         Ok(Some(reply)) => Response::json("200 OK", &reply),
         Ok(None) => Response::empty("202 Accepted"),
-        Err(_) => Response::core_failure(),
+        Err(_) => Response::core_failure(&bytes),
     }
 }
 

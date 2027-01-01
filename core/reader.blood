@@ -51,6 +51,9 @@ priv fn send(ctx: u64, args: std.json.Value) -> std.json.Value needs { Platform 
             fail Error { message:"WhatsApp send helper failed: $message; check chat before retrying" }
         }
     }
+    if field(output,"spawn_error").as_str() is .Some(reason) {
+        fail Error { message:"Cannot start WhatsApp send helper: $reason" }
+    }
     if !yes(output,"ok") {
         fail Error { message:"WhatsApp send helper failed before a result; check chat before retrying" }
     }

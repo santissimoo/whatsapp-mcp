@@ -12,6 +12,21 @@ use std::{
 
 const MAX_REQUEST: u64 = 64 * 1024;
 
+fn core_failure(request: &[u8]) -> Option<serde_json::Value> {
+    let parsed = serde_json::from_slice::<serde_json::Value>(request).ok();
+    let id = parsed.as_ref()?.get("id")?;
+    let id = if id.is_string() || id.is_number() {
+        id.clone()
+    } else {
+        serde_json::Value::Null
+    };
+    Some(serde_json::json!({
+        "jsonrpc":"2.0",
+        "id":id,
+        "error":{"code":-32603,"message":"WhatsApp core failed. Inspect the chat before retrying a send."}
+    }))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args == ["--help"] {
@@ -76,7 +91,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let response = host.run(if executor_paths { "executor" } else { "rpc" }, &line)?;
+        let response = match host.run(if executor_paths { "executor" } else { "rpc" }, &line) {
+            Ok(reply) => reply,
+            Err(error) => {
+                if let Some(reply) = core_failure(&line) {
+                    serde_json::to_writer(&mut output, &reply)?;
+                    output.write_all(b"\n")?;
+                    output.flush()?;
+                }
+                return Err(error);
+            }
+        };
         if let Some(response) = response {
             serde_json::to_writer(&mut output, &response)?;
             output.write_all(b"\n")?;
