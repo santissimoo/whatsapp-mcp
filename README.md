@@ -16,7 +16,20 @@ This is an independent project, not affiliated with or supported by WhatsApp/Met
 Desktop every ten seconds and posts directly to your T3 webhook. You can use
 it without a sending device, a separate intake server or a public listener.
 
-[Connect Executor](#use-with-executor-and-t3) · [Watch a chat](#watch-a-whatsapp-conversation) · [Start at login](docs/operations.md) · [Optional sending](#enable-sending)
+[Standalone MCP](#direct-mcp-setup) · [Connect Executor](#use-with-executor-and-t3) · [Watch a chat](#watch-a-whatsapp-conversation) · [Start at login](docs/operations.md) · [Optional sending](#enable-sending)
+
+## Choose how to connect
+
+Build one binary and choose one connection per client. Both modes use the same
+Blood core and local databases.
+
+| Connection | Process | Tool names and arguments |
+| --- | --- | --- |
+| [Standalone MCP](#direct-mcp-setup) | The client starts the executable with no arguments over stdio | Five native tools and six `watches.*` tools with plain arguments |
+| [Executor](#use-with-executor-and-t3) | The [Executor app](executor-app) connects to the authenticated `--serve` endpoint | `queries.*`, `mutations.send_message` and `watches.*` with `{accountId, input}` |
+
+For either mode, start one `--watch-service` worker if you need webhook
+delivery. Reading chats needs neither that worker nor a linked sender.
 
 ## Build and run
 
@@ -69,7 +82,7 @@ This starts the authenticated MCP endpoint at
 unauthenticated requests. Keep the token file private (mode 600). Anyone
 with that token can use the reader, manage watches and use a linked sender.
 
-In another terminal, start one worker under the same macOS user.
+For watch delivery, start one worker under the same macOS user in another terminal.
 
 ```sh
 whatsapp-mcp --watch-service
@@ -120,10 +133,16 @@ For Codex, an equivalent entry in `~/.codex/config.toml` is:
 command = "/absolute/path/to/whatsapp-mcp"
 ```
 
-If routing through Executor, register the same binary as a local stdio server.
-Prefer `spawnPerCall: true` so the process can exit between requests. Avoid also
-registering it directly in every client: duplicate registrations start duplicate
-processes. Watches use a separate background mode of the same executable.
+This mode needs no Executor account, HTTP listener or bearer token. Verify
+the connection with `tools/list`. Expect the five tools below plus the six
+[watch tools](#watch-a-whatsapp-conversation). Use `whatsapp_status` to check
+local access. Only connect a client you trust with the database and any
+configured send helper.
+
+For Executor, register only `executor mcp` with the client and follow the
+[app setup](#use-with-executor-and-t3). The app supplies account selection,
+credential storage, provider health checks and query or mutation routing.
+`--executor-paths` is for an existing stdio-to-HTTP companion.
 
 ## Tools
 
