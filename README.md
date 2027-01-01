@@ -154,6 +154,10 @@ credential storage, provider health checks and query or mutation routing.
 | `search_messages` | `query`; optional `chat_id`, `limit`, `cursor` | Literal substring matches |
 | `send_message` | `recipient_jid`, `text` | Send one text message; return WhatsApp server acknowledgment or an explicit error |
 
+For example, list up to five chats with standalone `find_chats` using
+`{"limit":5}`. Through Executor, call `queries.find_chats` with
+`{"accountId":"<connected-account-id>","input":{"limit":5}}`.
+
 Use the ID from `find_chats` in `read_messages`. Results are newest first. The
 default page size is 20, maximum 100. Pass `next_cursor` to continue with the same
 arguments. Cursors use date and row ID, so newly arriving messages do not shift
@@ -306,6 +310,10 @@ the companion MCP and the supervised worker. The companion proxies the
 original tools to that reader.
 
 ## Enable sending
+
+**There is no send preview.** Calling `send_message` or
+`mutations.send_message` with a valid target and linked helper can send
+immediately. Use the status tool to check setup without sending.
 
 Sending uses a separate WhatsApp linked device. The Desktop database cannot
 submit messages. Build the helper from its nested Go module and install it next
