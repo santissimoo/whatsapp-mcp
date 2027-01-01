@@ -1,11 +1,13 @@
 # WhatsApp Local MCP
 
-A small Rust MCP server that reads the local **WhatsApp Desktop database on macOS**.
+A Blood MCP server that reads the local **WhatsApp Desktop database on macOS**.
 Find chats and read or search messages without screenshots or UI automation. An
 optional, separately paired Go helper can send text through a WhatsApp linked device.
 
-The reader uses two direct dependencies (`rusqlite` and `serde_json`).
-SQLite is bundled into the executable. The optional send
+The [Blood core](core/) defines the MCP contracts and handles tool calls, SQLite
+queries, send validation, watch state and delivery. Cargo links it into a single
+executable with a Rust host for stdio, authenticated HTTP, bundled SQLite,
+the clock and child processes. The optional send
 helper uses [whatsmeow](https://github.com/tulir/whatsmeow) and stores a separate
 linked-device session locally. The default transport is stdio. The optional HTTP endpoint listens only on loopback.
 This is an independent project, not affiliated with or supported by WhatsApp/Meta.
@@ -18,7 +20,16 @@ it without a sending device, a separate intake server or a public listener.
 
 ## Build and run
 
-Install stable Rust, then:
+Use stable Rust, Apple Clang 17 or newer and the
+[Blood v0.0.30 release](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
+On Apple Silicon, the compiler should report `#76630ce8`. Keep the compiler and
+its `std-store` together in `~/.blood/toolchains/v0.0.30`, or set `BLOOD_DIR`
+to the extracted toolchain directory. The Cargo build uses that compiler
+directly and sets `BLOOD_TOOLCHAIN=local` for its subprocesses. Your global
+Blood default stays unchanged.
+
+Build from this directory. Run the status command only with the intended
+database and linked-device configuration.
 
 ```sh
 cargo build --release --locked
@@ -72,7 +83,8 @@ see the [companion instructions](#keep-an-existing-signed-reader).
 
 Check that `executor apps framework` matches the exact `apps` dependency in
 [package.json](executor-app/package.json). From the checkout, create once
-and use the returned ID to deploy. For upgrades, deploy to the existing ID.
+and use the returned ID to deploy. Before upgrading an existing installation,
+[check its provider identity and watch instructions](docs/operations.md#existing-executor-apps).
 
 ```sh
 executor apps create --name "WhatsApp" --files executor-app
@@ -355,6 +367,9 @@ this is a private database format, not a stable public API.
 ## Development
 
 ```sh
+export BLOOD_DIR="${BLOOD_DIR:-$HOME/.blood/toolchains/v0.0.30}"
+export BLOOD_TOOLCHAIN=local PATH="$BLOOD_DIR:$PATH"
+(cd core && "$BLOOD_DIR/blood" check && "$BLOOD_DIR/blood" lint)
 cargo test --locked
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
@@ -362,7 +377,9 @@ cargo clippy --locked --all-targets -- -D warnings
 
 Tests use synthetic databases only. They cover protocol framing, validation,
 read-only enforcement, live WAL reads, chat isolation, literal search, truncation,
-and pagination while new messages arrive. Do not commit databases, message
+pagination while new messages arrive, delayed sync, retry keys and acknowledgments.
+The existing Cargo tests invoke the linked Blood core. No linked device or
+webhook connection is needed. Do not commit databases, message
 exports, credentials, local signing material, or user-specific configuration.
 
 ## License

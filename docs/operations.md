@@ -52,6 +52,19 @@ Stopping the HTTP endpoint leaves the watch worker running. Before removing
 the installation, delete unneeded watches and their T3 webhook tasks. Protect
 the service directory and backups even after shutdown.
 
+## Existing Executor apps
+
+Some installations define the provider in a separate `provider.ts` under the
+name `WhatsApp v2`. The fresh-install app in this repo defines `WhatsApp Desktop`
+with a health check. Preserve the installed provider definition, account binding
+and app ID when updating a bridge. Replacing the provider can disconnect the
+saved account. The endpoint, bearer header, and eleven tool paths are shared.
+
+Older instructions assume every webhook includes `messagesText`. New watches
+default to metadata only. Keep the text permission explicit, and check
+`includeMessageText` and `expiresAt` before relying on a webhook template.
+Changing the binary alone does not update Executor's displayed instructions.
+
 ## Verify background Executor installations
 
 A terminal `--status` success does **not** prove that a launch agent can read the

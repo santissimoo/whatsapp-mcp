@@ -9,6 +9,22 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
       - run: rustup default stable
+      - name: Prepare Blood v0.0.30
+        run: |
+          set -eu
+          archive=blood-0.0.30-macos-arm64.tar.gz
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/$archive" -o "$RUNNER_TEMP/$archive"
+          echo "302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          echo "BLOOD_DIR=$RUNNER_TEMP/blood" >> "$GITHUB_ENV"
+          echo "BLOOD_TOOLCHAIN=local" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Check Blood core
+        working-directory: core
+        run: |
+          "$BLOOD_DIR/blood" check
+          "$BLOOD_DIR/blood" lint
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
