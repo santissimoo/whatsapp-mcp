@@ -1,0 +1,152 @@
+namespace whatsapp
+
+priv const CLAIM: str = """
+SELECT d.watch AS watch,
+        d.message_id AS message_id,
+        d.time_ms AS time_ms,
+        COALESCE(d.channel,w.channel) AS channel,
+        w.hook AS hook,
+        d.attempts AS attempt,
+        d.try_token+1 AS token,
+        d.failures AS failures,
+        d.require_ack AND w.require_ack AS require_ack,
+        d.include_message_text AND w.include_message_text AS include_text
+         FROM delivery d JOIN watch w ON w.id=d.watch
+         WHERE d.due_ms <= ?1 AND w.hook IS NOT NULL AND w.expires_ms > ?1
+           AND (d.attempts=0 OR w.require_ack)
+         ORDER BY d.time_ms, d.message_id LIMIT 1
+"""
+
+priv fn claim(ctx: u64, now: i64) -> std.json.Value needs { Platform } fails { Error } {
+    begin(ctx)?
+    execute(ctx,"UPDATE delivery SET due_ms=NULL,error='Wake was not acknowledged after 48 re-sends',exhausted_ms=?1 WHERE due_ms <= ?1 AND attempts > 48 AND require_ack=1",
+        [number(now)])?
+    let d = first(ctx,CLAIM,[number(now)])?
+    if !d.is_null() {
+        execute(ctx,"UPDATE delivery SET due_ms=?3,try_token=?4 WHERE watch=?1 AND message_id=?2",
+            [field(d,"watch"),field(d,"message_id"),number(now + LEASE_MS),field(d,"token")])?
+    }
+    commit(ctx)?
+    d
+}
+
+priv fn retire(ctx: u64, watch: str, hook: str) needs { Platform } fails { Error } {
+    begin(ctx)?
+    let changed = state(ctx,"UPDATE watch SET hook=NULL, scan_error='T3 webhook gone. Create a new watch with a fresh webhook.' WHERE id=?1 AND hook=?2",
+        [string(watch),string(hook)])?
+    if changed == number(1) { execute(ctx,"DELETE FROM delivery WHERE watch=?1",[string(watch)])? }
+    commit(ctx)?
+}
+
+priv const PERMISSION: str = """
+SELECT EXISTS(SELECT 1 FROM watch w WHERE w.id=?1 AND w.hook=?2 AND w.expires_ms>?3
+    AND (?4 IS NULL OR EXISTS(SELECT 1 FROM delivery d
+        WHERE d.watch=w.id AND d.message_id=?4 AND d.due_ms IS NOT NULL AND NOT d.acked
+        AND d.try_token=?6
+        AND (NOT ?5 OR (w.include_message_text AND d.include_message_text))))) AS allowed
+"""
+
+priv fn post(ctx: u64, watch: str, hook: str, payload: std.json.Value, token: std.json.Value) needs { Platform } fails { Error } {
+    // A retry lookup can outlive a lease, text permission, or the watch itself.
+    let permitted = first(ctx,PERMISSION,[string(watch),string(hook),number(clock(ctx)?),
+        field(payload,"messageId"),flag(has(payload,"messagesText")),token.clone()])?
+    if int(permitted,"allowed") != 1 { fail Error { message:"Watch or delivery changed before posting" } }
+    if !active_hook(hook) { fail Error { message:"Invalid T3 webhook configuration" } }
+    let data = payload.encode().replace("\\","\\\\").replace("\"","\\\"")
+    let config = "url = \"$hook\"\ndata-binary = \"$data\"\n"
+    let output = platform(ctx,"post",string(config)) catch {
+        Error { .. } => fail Error { message:"Could not start T3 webhook delivery" }
+    }
+    if !yes(output,"ok") { fail Error { message:"Could not reach the T3 webhook" } }
+    let code: Option<i64> = try std.num.parse_i64(text(output,"stdout"))
+    let .Some(status) = code else { fail Error { message:"No HTTP status from the T3 webhook" } }
+    if status == 404 || status == 410 { retire(ctx,watch,hook)? }
+    if status < 200 || status >= 300 { fail Error { message:"T3 webhook returned HTTP $status" } }
+}
+
+priv fn finish(ctx: u64, d: std.json.Value, now: i64, error: std.json.Value) needs { Platform } fails { Error } {
+    let success = error.is_null()
+    let due: std.json.Value = .Null
+    let failures: i64 = 0
+    if success {
+        if int(d,"require_ack") != 0 { due = number(now + ACK_INTERVAL_MS) }
+    } else {
+        failures = int(d,"failures") + 1
+        let delay: i64 = 5000
+        for _ in 0..std.num.min(failures,8).to_u64() { delay *= 2 }
+        due = number(now + std.num.min(delay,ACK_INTERVAL_MS))
+    }
+    begin(ctx)?
+    let changed = state(ctx,"UPDATE delivery SET attempts=attempts+?4, due_ms=CASE WHEN acked THEN NULL ELSE ?5 END, error=CASE WHEN acked THEN NULL ELSE ?6 END, failures=?7, last_posted_ms=CASE WHEN ?4 THEN ?8 ELSE last_posted_ms END WHERE watch=?1 AND message_id=?2 AND try_token=?3",
+        [field(d,"watch"),field(d,"message_id"),field(d,"token"),flag(success),due,error.clone(),number(failures),number(now)])?
+    if success && changed == number(1) {
+        execute(ctx,"UPDATE watch SET last_delivered_ms=?2,wakes=wakes+1 WHERE id=?1",[field(d,"watch"),number(now)])?
+    }
+    commit(ctx)?
+}
+
+priv fn deliver(ctx: u64, d: std.json.Value, cache: Vec<std.json.Value>) needs { Platform } fails { Error } {
+    let payload = body(ctx,d,cache) catch {
+        Error { .. } => fail Error { message:"Could not read the original WhatsApp message" }
+    }
+    post(ctx,text(d,"watch"),text(d,"hook"),payload,field(d,"token"))?
+}
+
+priv fn recover(ctx: u64, now: i64) needs { Platform } fails { Error } {
+    let destination = first(ctx,"SELECT id,hook FROM watch WHERE hook IS NOT NULL AND expires_ms>?1 ORDER BY rowid LIMIT 1",[number(now)])?
+    if destination.is_null() { return }
+    execute(ctx,"INSERT OR IGNORE INTO desktop_recovery (id,first_ms,due_ms) VALUES (1,?1,?1)",[number(now)])?
+    let job = first(ctx,"UPDATE desktop_recovery SET due_ms=?2 WHERE id=1 AND due_ms<=?1 RETURNING first_ms,attempts",
+        [number(now),number(now + LEASE_MS)])?
+    if job.is_null() { return }
+    let start = int(job,"first_ms")
+    let attempt = int(job,"attempts")
+    let payload = object([("source",string("whatsapp-health")),("watchId",field(destination,"id")),
+        ("deliveryKey",string("desktop-recovery:$start:$attempt"))])
+    let delivered = (try post(ctx,text(destination,"id"),text(destination,"hook"),payload,.Null)).is_ok()
+    let delay = if delivered { ACK_INTERVAL_MS } else { 60000 }
+    execute(ctx,"UPDATE desktop_recovery SET due_ms=?2,attempts=attempts+?3 WHERE id=1 AND first_ms=?1",
+        [number(start),number(clock(ctx)? + delay),flag(delivered)])?
+}
+
+priv fn cycle(ctx: u64) needs { Platform } fails { Error } {
+    let desktop = platform(ctx,"desktop",.Null)?
+    let source_error: std.json.Value = if desktop == number(0) { .Null }
+        else if desktop == number(1) { string("WhatsApp Desktop is closed; incoming messages are not syncing") }
+        else { string("Could not check whether WhatsApp Desktop is running") }
+    let now = clock(ctx)?
+    let cache = scan(ctx,now,source_error)?
+    if desktop == number(1) { recover(ctx,now)? }
+    else if desktop == number(0) { execute(ctx,"DELETE FROM desktop_recovery",[])? }
+    for _ in 0..MAX_POSTS {
+        let d = claim(ctx,clock(ctx)?)?
+        if d.is_null() { break }
+        let error: std.json.Value = .Null
+        deliver(ctx,d,cache) catch { Error { message } => { error = string(message) } }
+        finish(ctx,d,clock(ctx)?,error)?
+    }
+}
+
+// Internal host operations are never dispatched from a client-supplied method.
+priv fn watch_command(ctx: u64, mode: str, input: [u8]) -> std.json.Value needs { Platform } fails { Error } {
+    migrate(ctx,clock(ctx)?)?
+    if mode == "cycle" {
+        cycle(ctx)?
+        return .Null
+    }
+    let args = std.json.Value.parse_bytes(input) ?? .Null
+    let now = int(args,"now")
+    match mode {
+        "create" => create(ctx,field(args,"args"),now)?,
+        "list" => list(ctx,field(args,"thread"),now)?,
+        "scan" => array(scan(ctx,now,field(args,"error"))?),
+        "claim" => claim(ctx,now)?,
+        "body" => body(ctx,field(args,"delivery"),values(field(args,"cache")))?,
+        "finish" => {
+            finish(ctx,field(args,"delivery"),now,field(args,"error"))?
+            .Null
+        },
+        "ack" => ack(ctx,field(args,"id"),field(args,"keys"))?,
+        _ => fail Error { message:"Unknown host operation" }
+    }
+}

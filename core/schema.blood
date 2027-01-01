@@ -1,0 +1,61 @@
+namespace whatsapp
+
+priv const SCHEMA: str = """
+    PRAGMA foreign_keys=ON;
+    PRAGMA secure_delete=ON;
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS watch (
+        id TEXT PRIMARY KEY NOT NULL DEFAULT ('ww_' || lower(hex(randomblob(16)))),
+        kind TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        environment TEXT NOT NULL,
+        thread TEXT NOT NULL,
+        label TEXT,
+        require_ack INTEGER NOT NULL,
+        hook TEXT,
+        since_ms INTEGER NOT NULL,
+        high_ms INTEGER NOT NULL,
+        expires_ms INTEGER NOT NULL,
+        include_message_text INTEGER NOT NULL DEFAULT 0,
+        last_ok_ms INTEGER,
+        last_event_ms INTEGER,
+        last_delivered_ms INTEGER,
+        scan_error TEXT,
+        wakes INTEGER NOT NULL DEFAULT 0,
+        UNIQUE (kind, channel, environment, thread)
+    );
+    CREATE TABLE IF NOT EXISTS delivery (
+        watch TEXT NOT NULL REFERENCES watch(id) ON DELETE CASCADE,
+        message_id INTEGER NOT NULL,
+        time_ms INTEGER NOT NULL,
+        due_ms INTEGER,
+        require_ack INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        try_token INTEGER NOT NULL DEFAULT 0,
+        include_message_text INTEGER NOT NULL DEFAULT 0,
+        acked INTEGER NOT NULL DEFAULT 0,
+        failures INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        PRIMARY KEY (watch, message_id)
+    );
+    CREATE INDEX IF NOT EXISTS delivery_due ON delivery(due_ms) WHERE due_ms IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS watch_target (
+        watch TEXT NOT NULL REFERENCES watch(id) ON DELETE CASCADE,
+        channel TEXT NOT NULL,
+        since_ms INTEGER NOT NULL,
+        high_ms INTEGER NOT NULL,
+        scan_error TEXT,
+        PRIMARY KEY (watch, channel)
+    );
+    CREATE TABLE IF NOT EXISTS watch_create_key (
+        key TEXT PRIMARY KEY NOT NULL,
+        watch TEXT NOT NULL REFERENCES watch(id) ON DELETE CASCADE,
+        require_ack INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS desktop_recovery (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        first_ms INTEGER NOT NULL,
+        due_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0
+    );
+"""

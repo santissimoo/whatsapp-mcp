@@ -1,0 +1,6 @@
+Package {
+    name: "whatsapp"
+    version: "0.3.0"
+    toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["wa_run", "wa_call", "wa_copy", "wa_reply"] }
+}

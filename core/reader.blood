@@ -1,0 +1,104 @@
+namespace whatsapp
+
+priv fn status(ctx: u64, info: std.json.Value) -> std.json.Value needs { Platform } {
+    let base = object([("read_only",flag(true)),("database_path",field(info,"database"))])
+    let _ = platform(ctx,"open_chat",.Null) catch {
+        Error { message } => return extend(base,[("accessible",flag(false)),("error",string(message))])
+    }
+    for table in ["ZWACHATSESSION","ZWAMESSAGE"] {
+        let _ = columns(ctx,table) catch {
+            Error { message } => return extend(base,[("accessible",flag(true)),
+                ("schema_tables_present",flag(false)),("schema_error",string(message))])
+        }
+    }
+    extend(base,[("accessible",flag(true)),("schema_tables_present",flag(true)),("schema_error",.Null)])
+}
+
+priv fn unavailable(error: str) -> Vec<(str,std.json.Value)> {
+    [("send_supported",flag(false)),("send_ready",flag(false)),("send_error",string(error))]
+}
+
+priv fn send_status(ctx: u64) -> Vec<(str,std.json.Value)> needs { Platform } {
+    let output = platform(ctx,"status",.Null) catch {
+        Error { message } => {
+            if message.starts_with("WHATSAPP_SEND_HELPER") { return unavailable(message) }
+            return unavailable("Cannot start send helper: $message")
+        }
+    }
+    if !yes(output,"ok") { return unavailable("WhatsApp send helper status failed") }
+    let result = std.json.Value.parse(text(output,"stdout")) catch {
+        std.json.Bad { .. } => return unavailable("Invalid send helper status")
+    }
+    [("send_supported",flag(true)),("send_ready",flag(text(result,"outcome") == "linked")),
+        ("send_account_jid",field(result,"recipient_jid")),("send_error",field(result,"error"))]
+}
+
+priv fn send(ctx: u64, args: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    let .Some(jid) = field(args,"recipient_jid").as_str() else {
+        fail Error { message:"recipient_jid must be an exact chat JID from find_chats" }
+    }
+    let body = text(args,"text")
+    if body.trim().is_empty() || body.len() > 10000 {
+        fail Error { message:"text must be a nonempty string of at most 10000 bytes" }
+    }
+    if !chat_exists(ctx,jid)? {
+        fail Error { message:"recipient_jid is not an exact JID in the local WhatsApp chats; use find_chats to select it" }
+    }
+    let request = object([("recipient_jid",string(jid)),("text",string(body))])
+    let output = platform(ctx,"send",string(request.encode())) catch {
+        Error { message } => {
+            if message.starts_with("WHATSAPP_SEND_HELPER") { fail Error { message } }
+            fail Error { message:"WhatsApp send helper failed: $message; check chat before retrying" }
+        }
+    }
+    if !yes(output,"ok") {
+        fail Error { message:"WhatsApp send helper failed before a result; check chat before retrying" }
+    }
+    let result = std.json.Value.parse(text(output,"stdout")) catch {
+        std.json.Bad { .. } => fail Error { message:"WhatsApp send helper returned an invalid result; check chat before retrying" }
+    }
+    if !field(result,"accepted").is_bool() {
+        fail Error { message:"WhatsApp send helper omitted acceptance status; check chat before retrying" }
+    }
+    result
+}
+
+priv fn reader(ctx: u64, name: str, args: std.json.Value) -> (std.json.Value,bool) needs { Platform } fails { Error } {
+    let info = platform(ctx,"info",.Null)?
+    if yes(info,"reader") {
+        let params = object([("name",string(name)),("arguments",args.clone())])
+        let request = object([("jsonrpc",string("2.0")),("id",number(1)),("method",string("tools/call")),("params",params)])
+        let line = request.encode()
+        let caution = if name == "send_message" { "; check chat before retrying" } else { "" }
+        let output = platform(ctx,"reader",string("$line\n")) catch {
+            Error { message } => fail Error { message:"Cannot start the WhatsApp reader: $message$caution" }
+        }
+        if !yes(output,"ok") {
+            fail Error { message:"The WhatsApp reader did not complete its request$caution" }
+        }
+        let reply = std.json.Value.parse(text(output,"stdout")) catch {
+            std.json.Bad { .. } => fail Error { message:"Invalid response from the WhatsApp reader$caution" }
+        }
+        let result = field(reply,"result")
+        let payload = field(result,"structuredContent")
+        if !payload.is_object() { fail Error { message:"The WhatsApp reader returned no structured result$caution" } }
+        return (payload,yes(result,"isError"))
+    }
+    if name == "send_message" {
+        let result = send(ctx,args)?
+        let failed = !yes(result,"accepted")
+        return (result,failed)
+    }
+    if name == "whatsapp_status" { return (extend(status(ctx,info),send_status(ctx)),false) }
+    let _ = platform(ctx,"open_chat",.Null)?
+    if name == "find_chats" { return (chats(ctx,args)?,false) }
+    (messages(ctx,args,name == "search_messages")?,false)
+}
+
+priv fn read(ctx: u64, name: str, args: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    let reply = reader(ctx,name,args)?
+    if reply.1 {
+        fail Error { message:field(reply.0,"error").as_str() ?? "The WhatsApp reader failed" }
+    }
+    reply.0
+}

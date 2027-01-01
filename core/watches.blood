@@ -1,0 +1,223 @@
+namespace whatsapp
+
+priv fn valid_bytes(value: str, symbols: str, letters: bool) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if std.text.is_ascii_digit(b) || (letters && std.text.is_ascii_alnum(b)) { continue }
+        if b > 127 || !symbols.contains(value[i..i+1]) { return false }
+    }
+    !value.is_empty()
+}
+
+priv fn check_thread(thread: std.json.Value) fails { Error } {
+    let env = text(thread,"environmentId")
+    let id = text(thread,"threadId")
+    if env.len() >= 256 || id.len() >= 256 || !valid_bytes(env,":_-",true) || !valid_bytes(id,":_-%",true) {
+        fail Error { message:"t3Thread {environmentId, threadId} is required" }
+    }
+}
+
+priv fn active_hook(hook: str) -> bool {
+    let prefix = "https://relay.t3.codes/"
+    if !hook.starts_with(prefix) || hook.len() > prefix.len() + 4096 { return false }
+    valid_bytes(hook[prefix.len()..hook.len()],"/._~?&=%+-",true)
+}
+
+priv fn valid_channel(jid: str, group: bool) -> bool {
+    let pair = jid.split_once("@") catch { NotFound {} => return false }
+    if pair.before.len() > 64 || !valid_bytes(pair.before,"-",false) { return false }
+    match pair.after {
+        "lid" | "s.whatsapp.net" | "c.us" => true,
+        "g.us" => group,
+        _ => false
+    }
+}
+
+priv fn visible(ctx: u64, channel: str) needs { Platform } fails { Error } {
+    let page = read(ctx,"find_chats",object([("query",string(channel)),("limit",number(100))]))?
+    for chat in values(field(page,"chats")) {
+        if text(chat,"id") == channel { return }
+    }
+    fail Error { message:"The exact chat JID is not visible in WhatsApp; use find_chats" }
+}
+
+priv fn expiry(ctx: u64, value: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    if value.is_null() { return .Null }
+    let date = value.as_str() ?? ""
+    let zone = date.ends_with("Z") || (date.len() > 19 && date.is_char_boundary(19) &&
+        (date[19..date.len()].contains("+") || date[19..date.len()].contains("-")))
+    if date.contains("T") && zone {
+        let row = first(ctx,"SELECT CAST(unixepoch(?, 'subsec') * 1000 AS INTEGER) AS ms",[value.clone()])?
+        if !field(row,"ms").is_null() { return field(row,"ms") }
+    }
+    fail Error { message:"expiresAt must be an ISO timestamp with a timezone" }
+}
+
+priv fn since(value: std.json.Value, now: i64) -> i64 fails { Error } {
+    if value.is_null() { return now - now % 1000 - 1 }
+    let s = value.as_str() ?? ""
+    if s.len() <= 20 && valid_bytes(s,".",false) {
+        if (try std.num.parse_f64(s)) is .Ok(seconds) {
+            if seconds < 253402300800.0 { return (seconds * 1000.0).round().to_i64() }
+        }
+    }
+    fail Error { message:"sinceTs must be a Unix timestamp in decimal seconds" }
+}
+
+priv struct Spec {
+    kind: str,
+    channel: str,
+    environment: str,
+    thread: str,
+    key: std.json.Value,
+    require_ack: std.json.Value,
+    include_text: std.json.Value,
+    hook: std.json.Value
+}
+
+priv fn spec(args: std.json.Value) -> Spec fails { Error } {
+    let thread = field(args,"t3Thread")
+    check_thread(thread)?
+    let kind = text(args,"kind")
+    let target = field(args,"target")
+    let channel = if kind == "dm" { text(target,"userId") } else { text(target,"channel") }
+    if kind != "dm" && kind != "conversation" { fail Error { message:"kind must be dm or conversation" } }
+    if !valid_channel(channel,kind == "conversation") {
+        if kind == "dm" { fail Error { message:"dm needs target {userId} with a direct chat JID" } }
+        fail Error { message:"conversation needs target {channel} with a chat JID" }
+    }
+    let key = text(args,"idempotencyKey")
+    if has(args,"idempotencyKey") && (key.trim().is_empty() || key.len() > 256) {
+        fail Error { message:"idempotencyKey must be a nonempty string of at most 256 bytes" }
+    }
+    for name in ["includeMessageText","requireAck"] {
+        if has(args,name) && !field(args,name).is_bool() { fail Error { message:"$name must be a boolean" } }
+    }
+    if has(args,"webhookUrl") && !active_hook(text(args,"webhookUrl")) {
+        fail Error { message:"webhookUrl must be a T3 webhook URL on https://relay.t3.codes" }
+    }
+    Spec { kind, channel, environment:text(thread,"environmentId"), thread:text(thread,"threadId"),
+        key:field(args,"idempotencyKey"), require_ack:field(args,"requireAck"),
+        include_text:field(args,"includeMessageText"),hook:field(args,"webhookUrl") }
+}
+
+priv fn same_settings(s: Spec, row: std.json.Value) -> bool {
+    (s.require_ack.as_bool() ?? false) == (int(row,"require_ack") != 0) &&
+        (s.include_text.is_null() || s.include_text == flag(int(row,"include_message_text") != 0)) &&
+        (s.hook.is_null() || s.hook == field(row,"hook"))
+}
+
+priv fn lookup(ctx: u64, s: Spec) -> std.json.Value needs { Platform } fails { Error } {
+    if s.key.is_null() { return .Null }
+    let row = first(ctx,"SELECT w.id,w.kind,w.channel,w.environment,w.thread,k.require_ack,w.include_message_text,w.hook FROM watch_create_key k JOIN watch w ON w.id=k.watch WHERE k.key=?1",[s.key.clone()])?
+    if row.is_null() { return .Null }
+    if text(row,"kind") != s.kind || text(row,"channel") != s.channel || text(row,"environment") != s.environment ||
+        text(row,"thread") != s.thread || !same_settings(s,row) {
+        fail Error { message:"idempotencyKey is already used for a different watch request" }
+    }
+    field(row,"id")
+}
+
+priv fn create(ctx: u64, args: std.json.Value, now: i64) -> std.json.Value needs { Platform } fails { Error } {
+    let s = spec(args)?
+    let previous = lookup(ctx,s)?
+    if !previous.is_null() { return extend(watch_row(ctx,previous,now)?,[("created",flag(false))]) }
+    let expires = expiry(ctx,field(args,"expiresAt"))?
+    let start = since(field(args,"sinceTs"),now)?
+    let label = field(args,"label")
+    if has(args,"label") && (!label.is_str() || std.text.char_count(text(args,"label")) > 120) {
+        fail Error { message:"label must be at most 120 characters" }
+    }
+    let end = expires.as_i64() ?? (now + DEFAULT_WATCH_MS)
+    if end <= now || end > now + MAX_WATCH_MS {
+        fail Error { message:"expiresAt must be in the future and at most 168 hours away" }
+    }
+    visible(ctx,s.channel)?
+    begin(ctx)?
+    let raced = lookup(ctx,s)?
+    if !raced.is_null() {
+        commit(ctx)?
+        return extend(watch_row(ctx,raced,now)?,[("created",flag(false))])
+    }
+    let identity: Vec<std.json.Value> = [string(s.kind),string(s.channel),string(s.environment),string(s.thread)]
+    let deletion = identity.clone()
+    deletion.push(number(now))
+    execute(ctx,"DELETE FROM watch WHERE kind=?1 AND channel=?2 AND environment=?3 AND thread=?4 AND (hook IS NULL OR expires_ms <= ?5)",move deletion)?
+    let existing = first(ctx,"SELECT id,require_ack,include_message_text,hook FROM watch WHERE kind=?1 AND channel=?2 AND environment=?3 AND thread=?4 AND hook IS NOT NULL",move identity)?
+    let id = field(existing,"id")
+    let ack_setting = flag(s.require_ack.as_bool() ?? false)
+    if existing.is_null() {
+        if s.hook.is_null() { fail Error { message:"A T3 webhook URL is required for a new WhatsApp watch" } }
+        let row = first(ctx,"INSERT INTO watch (kind,channel,environment,thread,label,require_ack,hook,since_ms,high_ms,expires_ms,include_message_text) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10) RETURNING id",
+            [string(s.kind),string(s.channel),string(s.environment),string(s.thread),label,ack_setting.clone(),s.hook.clone(),number(start),number(end),flag(s.include_text.as_bool() ?? false)])?
+        id = field(row,"id")
+        execute(ctx,"INSERT INTO watch_target (watch,channel,since_ms,high_ms) VALUES (?1,?2,?3,?3)",[id.clone(),string(s.channel),number(start)])?
+    } else if !s.key.is_null() {
+        if !same_settings(s,existing) { fail Error { message:"The existing watch has different settings. To update it, omit idempotencyKey." } }
+    } else {
+        execute(ctx,"UPDATE watch SET label=COALESCE(?2,label), require_ack=COALESCE(?3,require_ack), hook=COALESCE(?4,hook), expires_ms=COALESCE(?5,expires_ms), include_message_text=COALESCE(?6,include_message_text) WHERE id=?1",
+            [id.clone(),label,s.require_ack.clone(),s.hook.clone(),expires,s.include_text.clone()])?
+        if s.include_text == flag(false) {
+            execute(ctx,"UPDATE delivery SET include_message_text=0 WHERE watch=?1 AND due_ms IS NOT NULL",[id.clone()])?
+        }
+        if s.require_ack == flag(false) {
+            execute(ctx,"UPDATE delivery SET due_ms=NULL,error=NULL,exhausted_ms=NULL WHERE watch=?1 AND attempts>0",[id.clone()])?
+        }
+    }
+    if !s.key.is_null() {
+        execute(ctx,"INSERT INTO watch_create_key (key,watch,require_ack) VALUES (?1,?2,?3)",[s.key.clone(),id.clone(),ack_setting])?
+    }
+    commit(ctx)?
+    extend(watch_row(ctx,id,now)?,[("created",flag(existing.is_null()))])
+}
+
+priv fn subscribe(ctx: u64, id: std.json.Value, channels: std.json.Value, now: i64) -> std.json.Value needs { Platform } fails { Error } {
+    let items = values(channels)
+    if items.is_empty() || items.len() > 50 { fail Error { message:"channels must contain 1–50 exact chat JIDs" } }
+    for item in items {
+        if !valid_channel(item.as_str() ?? "",true) { fail Error { message:"Invalid chat JID" } }
+    }
+    let fresh: Vec<std.json.Value> = []
+    for item in items {
+        if !fresh.contains(item) && first(ctx,"SELECT 1 FROM watch_target WHERE watch=?1 AND channel=?2",[id.clone(),item.clone()])?.is_null() {
+            visible(ctx,item.as_str() ?? "")?
+            fresh.push(item.clone())
+        }
+    }
+    begin(ctx)?
+    let row = first(ctx,"SELECT hook IS NOT NULL AND expires_ms > ?2 AS active FROM watch WHERE id=?1",[id.clone(),number(now)])?
+    if row.is_null() { fail Error { message:"no such watch" } }
+    if int(row,"active") == 0 { fail Error { message:"Cannot subscribe to an inactive watch" } }
+    let start = since(.Null,now)?
+    let added: Vec<std.json.Value> = []
+    for channel in fresh {
+        let count = state(ctx,"INSERT OR IGNORE INTO watch_target (watch,channel,since_ms,high_ms) VALUES (?1,?2,?3,?3)",
+            [id.clone(),channel.clone(),number(start)])?
+        if count == number(1) { added.push(channel.clone()) }
+    }
+    commit(ctx)?
+    extend(watch_row(ctx,id,now)?,[("added",array(move added))])
+}
+
+priv fn watch_call(ctx: u64, name: str, args: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    migrate(ctx,clock(ctx)?)?
+    let now = clock(ctx)?
+    if name == "watches.create" { return create(ctx,args,now)? }
+    if name == "watches.list" {
+        let thread = field(args,"t3Thread")
+        if has(args,"t3Thread") { check_thread(thread)? }
+        return object([("watches",list(ctx,thread,now)?)])
+    }
+    let id = field(args,"id")
+    if text(args,"id").is_empty() { fail Error { message:"id is required" } }
+    match name {
+        "watches.ack" => ack(ctx,id,field(args,"keys"))?,
+        "watches.subscribe" => subscribe(ctx,id,field(args,"channels"),now)?,
+        "watches.pending" => pending(ctx,id,field(args,"limit"))?,
+        "watches.delete" => {
+            if state(ctx,"DELETE FROM watch WHERE id=?1",[id.clone()])? == number(0) { fail Error { message:"no such watch" } }
+            object([("deleted",flag(true)),("id",id)])
+        },
+        _ => fail Error { message:"Unknown watch tool" }
+    }
+}

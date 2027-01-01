@@ -1,0 +1,164 @@
+namespace whatsapp
+
+priv const DEFAULT_WATCH_MS: i64 = 259200000
+priv const MAX_WATCH_MS: i64 = 604800000
+priv const ACK_INTERVAL_MS: i64 = 1800000
+priv const LEASE_MS: i64 = 30000
+
+priv fn clock(ctx: u64) -> i64 needs { Platform } fails { Error } {
+    let .Some(now) = platform(ctx,"now",.Null)?.as_i64() else { fail Error { message:"Clock unavailable" } }
+    now
+}
+
+priv fn state(ctx: u64, sql: str, move params: Vec<std.json.Value>) -> std.json.Value needs { Platform } fails { Error } {
+    query(ctx,"state",sql,move params)?
+}
+
+priv fn first(ctx: u64, sql: str, move params: Vec<std.json.Value>) -> std.json.Value needs { Platform } fails { Error } {
+    let rows = state(ctx,sql,move params)?
+    rows.at(0) ?? .Null
+}
+
+priv fn execute(ctx: u64, sql: str, move params: Vec<std.json.Value>) needs { Platform } fails { Error } {
+    let _ = state(ctx,sql,move params)?
+}
+
+priv fn begin(ctx: u64) needs { Platform } fails { Error } { execute(ctx,"BEGIN IMMEDIATE",[])? }
+priv fn commit(ctx: u64) needs { Platform } fails { Error } { execute(ctx,"COMMIT",[])? }
+
+priv fn migrate(ctx: u64, now: i64) needs { Platform } fails { Error } {
+    let _ = platform(ctx,"state",object([("sql",string(SCHEMA)),("batch",flag(true))]))?
+    begin(ctx)?
+    for table in ["watch","delivery"] {
+        if first(ctx,"SELECT 1 FROM pragma_table_info('$table') WHERE name='include_message_text'",[])?.is_null() {
+            execute(ctx,"ALTER TABLE $table ADD COLUMN include_message_text INTEGER NOT NULL DEFAULT 0",[])?
+            if table == "watch" {
+                execute(ctx,"UPDATE watch SET include_message_text=1, expires_ms=COALESCE(expires_ms,?1)",[number(now + DEFAULT_WATCH_MS)])?
+            } else { execute(ctx,"UPDATE delivery SET include_message_text=1",[])? }
+        }
+    }
+    for name in ["channel","acked_ms","last_posted_ms","exhausted_ms"] {
+        if first(ctx,"SELECT 1 FROM pragma_table_info('delivery') WHERE name=?",[string(name)])?.is_null() {
+            let kind = if name == "channel" { "TEXT" } else { "INTEGER" }
+            execute(ctx,"ALTER TABLE delivery ADD COLUMN $name $kind",[])?
+        }
+    }
+    execute(ctx,"INSERT OR IGNORE INTO watch_target (watch,channel,since_ms,high_ms,scan_error) SELECT id,channel,since_ms,high_ms,scan_error FROM watch",[])?
+    commit(ctx)?
+}
+
+priv const LIST: str = """
+SELECT id AS id,
+        kind AS kind,
+        channel AS channel,
+        environment AS environment,
+        thread AS thread,
+        label AS label,
+        require_ack AS require_ack,
+        hook IS NOT NULL AS has_hook,
+        wakes AS wakes,
+        strftime('%Y-%m-%dT%H:%M:%fZ', last_event_ms / 1000.0, 'unixepoch') AS lastEventAt,
+        strftime('%Y-%m-%dT%H:%M:%fZ', last_delivered_ms / 1000.0, 'unixepoch') AS lastDeliveredAt,
+        strftime('%Y-%m-%dT%H:%M:%fZ', last_ok_ms / 1000.0, 'unixepoch') AS lastOkAt,
+        COALESCE(scan_error, (SELECT error FROM delivery WHERE watch=w.id AND error IS NOT NULL ORDER BY time_ms DESC LIMIT 1)) AS lastError,
+        (scan_error IS NOT NULL) + (SELECT count(*) FROM delivery WHERE watch=w.id AND error IS NOT NULL) AS errorCount,
+        strftime('%Y-%m-%dT%H:%M:%fZ', expires_ms / 1000.0, 'unixepoch') AS expiresAt,
+        hook IS NOT NULL AND expires_ms > ?1 AS enabled,
+        (SELECT json_group_array(channel) FROM
+                (SELECT channel FROM watch_target WHERE watch=w.id ORDER BY channel)) AS channels,
+        (SELECT count(*) FROM delivery WHERE watch=w.id AND acked=0 AND due_ms IS NOT NULL AND attempts=0) AS pending,
+        (SELECT count(*) FROM delivery WHERE watch=w.id AND acked=0 AND due_ms IS NOT NULL AND attempts>0) AS awaitingAck,
+        (SELECT count(*) FROM delivery WHERE watch=w.id AND acked=0 AND due_ms IS NULL AND (exhausted_ms IS NOT NULL OR error='Wake was not acknowledged after 48 re-sends')) AS exhausted,
+        (SELECT strftime('%Y-%m-%dT%H:%M:%fZ',max(acked_ms)/1000.0,'unixepoch') FROM delivery WHERE watch=w.id) AS lastAckAt,
+        include_message_text AS include_text
+        FROM watch w WHERE ?2 IS NULL OR (environment=?2 AND thread=?3) ORDER BY rowid
+"""
+
+priv fn list(ctx: u64, thread: std.json.Value, now: i64) -> std.json.Value needs { Platform } fails { Error } {
+    let rows = state(ctx,LIST,[number(now),field(thread,"environmentId"),field(thread,"threadId")])?
+    let result: Vec<std.json.Value> = []
+    for row in values(rows) {
+        let target = object([("channel",field(row,"channel"))])
+        if text(row,"kind") == "dm" { target = extend(target,[("userId",field(row,"channel"))]) }
+        let channels = std.json.Value.parse(text(row,"channels")) catch {
+            std.json.Bad { .. } => fail Error { message:"Invalid watch channels" }
+        }
+        let thread_info = object([("environmentId",field(row,"environment")),("threadId",field(row,"thread"))])
+        let counts = std.json.object()
+        for key in ["pending","awaitingAck","exhausted","lastAckAt"] { counts.push(key,field(row,key)) }
+        let item = std.json.object()
+        for key in ["id","kind","label","wakes","lastEventAt","lastDeliveredAt","lastOkAt","lastError","errorCount","expiresAt"] {
+            item.push(key,field(row,key))
+        }
+        item.push("target",target)
+        item.push("channels",channels)
+        item.push("t3Thread",thread_info)
+        item.push("requireAck",flag(int(row,"require_ack") != 0))
+        item.push("hasWebhook",flag(int(row,"has_hook") != 0))
+        item.push("enabled",flag(int(row,"enabled") != 0))
+        item.push("includeMessageText",flag(int(row,"include_text") != 0))
+        item.push("deliveries",counts.finish())
+        result.push(item.finish())
+    }
+    array(move result)
+}
+
+priv fn watch_row(ctx: u64, id: std.json.Value, now: i64) -> std.json.Value needs { Platform } fails { Error } {
+    for row in values(list(ctx,.Null,now)?) {
+        if field(row,"id") == id { return row.clone() }
+    }
+    fail Error { message:"no such watch" }
+}
+
+priv const PENDING: str = """
+SELECT COALESCE(d.channel,w.channel) AS channel,
+        message_id AS messageId,
+        attempts AS attempts,
+        CASE WHEN due_ms IS NULL THEN 'exhausted' WHEN attempts>0 THEN 'awaiting_ack' ELSE 'pending' END AS state,
+        strftime('%Y-%m-%dT%H:%M:%fZ',due_ms/1000.0,'unixepoch') AS nextAttemptAt,
+        strftime('%Y-%m-%dT%H:%M:%fZ',last_posted_ms/1000.0,'unixepoch') AS lastPostedAt,
+        strftime('%Y-%m-%dT%H:%M:%fZ',exhausted_ms/1000.0,'unixepoch') AS exhaustedAt
+        FROM delivery d JOIN watch w ON w.id=d.watch
+        WHERE d.watch=?1 AND acked=0 AND (due_ms IS NOT NULL OR exhausted_ms IS NOT NULL
+            OR error='Wake was not acknowledged after 48 re-sends')
+        ORDER BY time_ms,message_id LIMIT ?2
+"""
+
+priv fn pending(ctx: u64, id: std.json.Value, limit: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    let n = if limit.is_null() { 100 } else { limit.as_i64() ?? 0 }
+    if n < 1 || n > 100 { fail Error { message:"limit must be 1–100" } }
+    if first(ctx,"SELECT 1 FROM watch WHERE id=?",[id.clone()])?.is_null() { fail Error { message:"no such watch" } }
+    let rows = state(ctx,PENDING,[id.clone(),number(n)])?
+    let items: Vec<std.json.Value> = []
+    for row in values(rows) {
+        let channel = text(row,"channel")
+        let message = int(row,"messageId")
+        items.push(extend(row,[("eventKey",string("$channel:$message"))]))
+    }
+    object([("id",id.clone()),("pending",array(move items))])
+}
+
+priv fn ack(ctx: u64, id: std.json.Value, keys: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    let items = values(keys)
+    if items.is_empty() || items.len() > 100 { fail Error { message:"keys must contain 1–100 wake keys" } }
+    begin(ctx)?
+    let now = clock(ctx)?
+    let acked: Vec<std.json.Value> = []
+    let unknown: Vec<std.json.Value> = []
+    for item in items {
+        let key = item.as_str() ?? ""
+        if key.is_empty() || key.len() >= 100 { fail Error { message:"Invalid wake key" } }
+        let found = false
+        if (try key.rsplit_once(":")) is .Ok(pair) {
+            let parsed: Option<i64> = try std.num.parse_i64(pair.after)
+            if parsed is .Some(message) {
+                let count = state(ctx,"UPDATE delivery SET acked=1,due_ms=NULL,error=NULL,acked_ms=COALESCE(acked_ms,?4) WHERE watch=?1 AND message_id=?2 AND try_token>0 AND COALESCE(channel,(SELECT channel FROM watch WHERE id=?1))=?3",
+                    [id.clone(),number(message),string(pair.before),number(now)])?
+                found = (count.as_i64() ?? 0) > 0
+            }
+        }
+        if found { acked.push(item.clone()) } else { unknown.push(item.clone()) }
+    }
+    commit(ctx)?
+    object([("acked",array(move acked)),("unknown",array(move unknown))])
+}

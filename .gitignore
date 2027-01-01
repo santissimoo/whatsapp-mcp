@@ -9,3 +9,4 @@ __pycache__/
 
 /executor-app/node_modules/
 /executor-app/bun.lock
+.blood/

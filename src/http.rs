@@ -114,6 +114,17 @@ impl Response {
         }
     }
 
+    fn core_failure() -> Self {
+        Self::json(
+            "500 Internal Server Error",
+            &serde_json::json!({
+                "jsonrpc":"2.0",
+                "id":null,
+                "error":{"code":-32603,"message":"WhatsApp core failed. Inspect the chat before retrying a send."}
+            }),
+        )
+    }
+
     fn json(status: &'static str, body: &Value) -> Self {
         Self {
             status,
@@ -205,18 +216,16 @@ fn respond(request: &Request, body: &mut impl Read, token: &str, database: &Path
     if body.read_exact(&mut bytes).is_err() {
         return Response::empty("400 Bad Request");
     }
-    let Ok(reader) = crate::reader::Reader::new(database) else {
-        return Response::empty("500 Internal Server Error");
+    let Ok(mut host) = crate::Host::new(database) else {
+        return Response::core_failure();
     };
-    match serde_json::from_slice::<Value>(&bytes) {
-        Err(_) => Response::json(
-            "400 Bad Request",
-            &crate::error(&Value::Null, -32700, "Invalid JSON"),
-        ),
-        Ok(message) => match crate::handle(&reader, message, true) {
-            Some(reply) => Response::json("200 OK", &reply),
-            None => Response::empty("202 Accepted"),
-        },
+    match host.run("executor", &bytes) {
+        Ok(Some(reply)) if reply["error"]["code"] == -32700 => {
+            Response::json("400 Bad Request", &reply)
+        }
+        Ok(Some(reply)) => Response::json("200 OK", &reply),
+        Ok(None) => Response::empty("202 Accepted"),
+        Err(_) => Response::core_failure(),
     }
 }
 

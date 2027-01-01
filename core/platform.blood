@@ -1,0 +1,42 @@
+namespace whatsapp
+
+priv extern service Platform {
+    fn call(ctx: u64, op: [u8], data: [u8]) -> u64 = "wa_call"
+    fn copy(ctx: u64, mut out: [u8]) = "wa_copy"
+    fn reply(ctx: u64, data: [u8]) = "wa_reply"
+}
+
+priv struct Error { message: str }
+
+priv fn string(value: str) -> std.json.Value { .Str(value.clone()) }
+priv fn number(value: i64) -> std.json.Value { std.json.Value.from_i64(value) }
+priv fn flag(value: bool) -> std.json.Value { .Bool(value) }
+priv fn array(move items: Vec<std.json.Value>) -> std.json.Value { .List(items.items) }
+
+priv fn object(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let result = std.json.object()
+    for field in fields { result.push(field.0, field.1) }
+    result.finish()
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+priv fn text(v: std.json.Value, key: str) -> str { field(v, key).as_str() ?? "" }
+priv fn int(v: std.json.Value, key: str) -> i64 { field(v, key).as_i64() ?? 0 }
+priv fn yes(v: std.json.Value, key: str) -> bool { field(v, key).as_bool() ?? false }
+priv fn values(v: std.json.Value) -> Vec<std.json.Value> {
+    if v is .List(items) { return Vec { items: items.clone() } }
+    []
+}
+
+priv fn platform(ctx: u64, op: str, input: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    let size = Platform.call(ctx, op, input.encode())
+    let bytes = std.bytes.Bytes.new()
+    bytes.resize(size, 0)
+    Platform.copy(ctx, mut bytes.slice_mut(0, size))
+    let result = std.json.Value.parse_bytes(bytes.view_of()) catch {
+        std.json.Bad { .. } => fail Error { message: "Invalid platform response" }
+    }
+    if has(result, "error") { fail Error { message: text(result, "error") } }
+    field(result, "value")
+}

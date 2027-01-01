@@ -1,0 +1,394 @@
+namespace whatsapp
+
+priv const TOOLS: str = """
+[
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Check local database access without reading message bodies.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {},
+      "required": [],
+      "type": "object"
+    },
+    "name": "whatsapp_status"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Find local WhatsApp chats by name or JID substring, newest first.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "description": "Opaque next_cursor from the preceding page; keep other arguments unchanged.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 20,
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "find_chats"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read a chat's local messages, newest first. Text is limited to 2000 characters.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "chat_id": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "cursor": {
+          "description": "Opaque next_cursor from the preceding page; keep other arguments unchanged.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 20,
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "chat_id"
+      ],
+      "type": "object"
+    },
+    "name": "read_messages"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Search literal text substrings, optionally in one chat. Searches may scan the database; timeout is 5 seconds.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "chat_id": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "cursor": {
+          "description": "Opaque next_cursor from the preceding page; keep other arguments unchanged.",
+          "type": "string"
+        },
+        "limit": {
+          "default": 20,
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "search_messages"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Send one text message to an exact local WhatsApp chat JID through a separately linked device. Returns server acknowledgement or an explicit uncertain outcome; inspect the chat before retrying.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "recipient_jid": {
+          "description": "Exact group or user JID from find_chats, such as 123@g.us.",
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "text": {
+          "maxLength": 10000,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "recipient_jid",
+        "text"
+      ],
+      "type": "object"
+    },
+    "name": "send_message"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Wake a T3 thread for new WhatsApp messages. Use a chat JID from find_chats. New watches need a T3 webhook. Set requireAck:true for retries until a completion worker or the receiving agent calls watches.ack. New watches send metadata only and expire in 72 hours by default. Only with permission, set includeMessageText:true and template {{body.messagesText}} for untrusted sender and text. T3 can log the webhook body. Use {{body.deliveryKey}} for webhook deduplication.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expiresAt": {
+          "description": "ISO timestamp with timezone, at most 168 hours from now. Omit to keep an existing expiry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "idempotencyKey": {
+          "maxLength": 256,
+          "minLength": 1,
+          "type": "string"
+        },
+        "includeMessageText": {
+          "description": "Include sender and text in T3 webhook bodies for new events. Defaults to false for new watches. Omit to keep the existing choice.",
+          "type": "boolean"
+        },
+        "kind": {
+          "enum": [
+            "dm",
+            "conversation"
+          ],
+          "type": "string"
+        },
+        "label": {
+          "maxLength": 120,
+          "type": "string"
+        },
+        "requireAck": {
+          "type": "boolean"
+        },
+        "sinceTs": {
+          "description": "Unix epoch seconds as a decimal string. Defaults to now.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "t3Thread": {
+          "additionalProperties": false,
+          "properties": {
+            "environmentId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "threadId": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "environmentId",
+            "threadId"
+          ],
+          "type": "object"
+        },
+        "target": {
+          "additionalProperties": false,
+          "properties": {
+            "channel": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "userId": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "webhookUrl": {
+          "description": "Private T3 scheduled task webhook URL",
+          "type": "string"
+        }
+      },
+      "required": [
+        "t3Thread",
+        "kind",
+        "target"
+      ],
+      "type": "object"
+    },
+    "name": "watches.create"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "List WhatsApp watches with health and optionally filter by T3 thread.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "t3Thread": {
+          "additionalProperties": false,
+          "properties": {
+            "environmentId": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "threadId": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "environmentId",
+            "threadId"
+          ],
+          "type": "object"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "name": "watches.list"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Open wakes for one WhatsApp watch, with delivery state and retry timing. No message content.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "limit": {
+          "default": 100,
+          "maximum": 100,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "name": "watches.pending"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "Add exact WhatsApp chat JIDs to a watch from now, without changing its webhook or existing cursors.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "channels": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 50,
+          "minItems": 1,
+          "type": "array"
+        },
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "channels"
+      ],
+      "type": "object"
+    },
+    "name": "watches.subscribe"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Acknowledge handled wake keys so a requireAck watch stops retrying them.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "keys": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 100,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "keys"
+      ],
+      "type": "object"
+    },
+    "name": "watches.ack"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Remove a WhatsApp watch and its pending deliveries.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "name": "watches.delete"
+  }
+]
+"""

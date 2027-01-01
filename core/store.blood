@@ -1,0 +1,179 @@
+namespace whatsapp
+
+priv fn query(ctx: u64, db: str, sql: str, move params: Vec<std.json.Value>) -> std.json.Value needs { Platform } fails { Error } {
+    platform(ctx,db,object([("sql",string(sql)),("params",array(move params))]))?
+}
+
+priv fn columns(ctx: u64, table: str) -> Vec<str> needs { Platform } fails { Error } {
+    let rows = query(ctx,"chat","PRAGMA table_info($table)",[])?
+    if rows.len() == 0 { fail Error { message:"Unsupported WhatsApp schema: missing $table." } }
+    let names: Vec<str> = []
+    for row in values(rows) { names.push(text(row,"name")) }
+    names
+}
+
+priv fn optional(names: Vec<str>, prefix: str, aliases: str) -> str {
+    for alias in aliases.split(" or ") {
+        for name in names {
+            if std.text.eq_ignore_ascii_case(name,alias) { return "$prefix\"$alias\"" }
+        }
+    }
+    "NULL"
+}
+
+priv fn required(names: Vec<str>, prefix: str, aliases: str) -> str fails { Error } {
+    let column = optional(names,prefix,aliases)
+    if column == "NULL" {
+        let table = if prefix == "m." { "ZWAMESSAGE" } else { "ZWACHATSESSION" }
+        fail Error { message:"Unsupported WhatsApp schema: $table needs $aliases." }
+    }
+    column
+}
+
+priv const JID: str = "ZCONTACTJID or ZJID or ZREMOTEJID"
+priv const NAME: str = "ZPARTNERNAME or ZDISPLAYNAME or ZTITLE or ZNAME"
+
+priv fn chat_exists(ctx: u64, jid: str) -> bool needs { Platform } fails { Error } {
+    if jid.len() > 4096 || !std.bytes.is_ascii(jid) || !jid.contains("@") { return false }
+    let _ = platform(ctx,"open_chat",.Null)?
+    let col = required(columns(ctx,"ZWACHATSESSION")?,"",JID)?
+    query(ctx,"chat","SELECT 1 FROM ZWACHATSESSION WHERE $col = ? LIMIT 1",[string(jid)])?.len() > 0
+}
+
+priv fn argument(args: std.json.Value, key: str, needed: bool) -> str fails { Error } {
+    if !needed && !has(args,key) { return "" }
+    let value = text(args,key)
+    if value.trim().is_empty() || value.len() > 4096 {
+        fail Error { message:"$key must be a nonempty string of at most 4096 bytes" }
+    }
+    value
+}
+
+priv fn like(q: str) -> std.json.Value {
+    let pattern = q.replace("\\","\\\\").replace("%","\\%").replace("_","\\_")
+    string("%$pattern%")
+}
+
+priv struct Page {
+    sql: str,
+    filters: Vec<str>,
+    params: Vec<std.json.Value>,
+    date: str,
+    pk: str,
+    key: str
+}
+
+priv fn item(row: std.json.Value) -> std.json.Value {
+    let obj = std.json.object()
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            if name.starts_with("_") || values[i].is_null() { continue }
+            if name == "from_me" && values[i].as_i64().is_some() {
+                obj.push(name,flag(int(row,name) != 0))
+            } else { obj.push(name,values[i]) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn page(ctx: u64, args: std.json.Value, move p: Page) -> std.json.Value needs { Platform } fails { Error } {
+    let limit = if has(args,"limit") { int(args,"limit") } else { 20 }
+    if limit < 1 || limit > 100 { fail Error { message:"limit must be an integer from 1 to 100" } }
+    let cursor = argument(args,"cursor",false)?
+    let pk = p.pk
+    let date = p.date
+    let order = "COALESCE($date, 0)"
+    if !cursor.is_empty() {
+        let pair = std.json.Value.parse(cursor) catch {
+            std.json.Bad { .. } => fail Error { message:"Invalid cursor; use next_cursor from the previous page" }
+        }
+        let parts = values(pair)
+        if parts.len() != 2 { fail Error { message:"Invalid cursor" } }
+        let .Some(stamp) = parts[0].as_f64() else { fail Error { message:"Invalid cursor date" } }
+        if !stamp.is_finite() { fail Error { message:"Invalid cursor date" } }
+        if parts[1].as_i64().is_none() { fail Error { message:"Invalid cursor id" } }
+        p.filters.push("($order, $pk) < (?, ?)")
+        p.params.push(std.json.Value.from_f64(stamp))
+        p.params.push(parts[1].clone())
+    }
+    if !p.filters.is_empty() {
+        p.sql.push(" WHERE ")
+        p.sql.push(std.text.join(p.filters," AND "))
+    }
+    p.sql.push(" ORDER BY $order DESC, $pk DESC LIMIT ?")
+    p.params.push(number(limit + 1))
+    let rows = query(ctx,"chat",p.sql,move p.params)?
+    let items: Vec<std.json.Value> = []
+    let result = std.json.object()
+    let next = ""
+    for row in values(rows) {
+        if items.len() == limit.to_u64() {
+            result.push("next_cursor",string(next))
+            break
+        }
+        next = array([field(row,"_date"),field(row,"_id")]).encode()
+        items.push(item(row))
+    }
+    result.push("count",std.json.Value.from_u64(items.len()))
+    result.push(p.key,array(move items))
+    result.finish()
+}
+
+priv fn chats(ctx: u64, args: std.json.Value) -> std.json.Value needs { Platform } fails { Error } {
+    let c = columns(ctx,"ZWACHATSESSION")?
+    let pk = required(c,"","Z_PK")?
+    let jid = required(c,"",JID)?
+    let name = optional(c,"",NAME)
+    let date = optional(c,"","ZLASTMESSAGEDATE or ZMESSAGEDATE")
+    let sql = "SELECT COALESCE(NULLIF($jid, ''), 'ZWACHATSESSION:' || $pk) AS id, substr(COALESCE($name, $jid), 1, 300) AS name, $date AS last_message_timestamp, strftime('%Y-%m-%dT%H:%M:%fZ', $date+978307200, 'unixepoch') AS last_message_timestamp_iso, COALESCE($date,0) AS _date, $pk AS _id FROM ZWACHATSESSION"
+    let p = Page { sql, filters:[], params:[], date, pk, key:"chats" }
+    let q = argument(args,"query",false)?
+    if !q.is_empty() {
+        p.filters.push("($jid LIKE ? ESCAPE '\\' OR $name LIKE ? ESCAPE '\\')")
+        p.params.push(like(q))
+        p.params.push(like(q))
+    }
+    page(ctx,args,move p)?
+}
+
+priv fn messages(ctx: u64, args: std.json.Value, search: bool) -> std.json.Value needs { Platform } fails { Error } {
+    let m = columns(ctx,"ZWAMESSAGE")?
+    let c = columns(ctx,"ZWACHATSESSION")?
+    let pk = required(m,"m.","Z_PK")?
+    let cpk = required(c,"c.","Z_PK")?
+    let relation = required(m,"m.","ZCHATSESSION or ZCHAT")?
+    let jid = required(c,"c.",JID)?
+    let name = optional(c,"c.",NAME)
+    let date = required(m,"m.","ZMESSAGEDATE or ZSENTDATE or ZDATE")?
+    let body = required(m,"m.","ZTEXT or ZBODY")?
+    let sender = optional(m,"m.","ZFROMJID or ZSENDERJID")
+    let recipient = optional(m,"m.","ZTOJID")
+    let own = optional(m,"m.","ZISFROMME or ZFROMME")
+    let kind = optional(m,"m.","ZMESSAGETYPE or ZMEDIATYPE")
+    let status = optional(m,"m.","ZMESSAGESTATUS or ZSTATUS")
+    let sql = "SELECT $pk AS id, $date AS timestamp, strftime('%Y-%m-%dT%H:%M:%fZ', $date+978307200, 'unixepoch') AS timestamp_iso, substr($body,1,2000) AS text, length($body)>2000 AS text_truncated, substr($sender,1,300) AS \"from\", substr($recipient,1,300) AS \"to\", $own AS from_me, $kind AS type, $status AS status, COALESCE(NULLIF($jid,''),'ZWACHATSESSION:' || $cpk) AS chat_id, substr($name,1,300) AS chat_name, COALESCE($date,0) AS _date, $pk AS _id FROM ZWAMESSAGE m LEFT JOIN ZWACHATSESSION c ON $relation = $cpk"
+    let p = Page { sql, filters:[], params:[], date, pk, key:"messages" }
+    let chat = argument(args,"chat_id",!search)?
+    let extra: Vec<(str,std.json.Value)> = []
+    if !chat.is_empty() {
+        let prefix = "ZWACHATSESSION:"
+        if chat.starts_with(prefix) {
+            let parsed: Option<i64> = try std.num.parse_i64(chat[prefix.len()..chat.len()])
+            let .Some(id) = parsed else { fail Error { message:"Invalid chat_id" } }
+            p.filters.push("$cpk = ?")
+            p.params.push(number(id))
+        } else {
+            p.filters.push("$jid = ?")
+            p.params.push(string(chat))
+        }
+        extra.push(("chat_id",string(chat)))
+    }
+    if search {
+        let q = argument(args,"query",true)?
+        p.filters.push("$body LIKE ? ESCAPE '\\'")
+        p.params.push(like(q))
+        extra.push(("query",string(q)))
+    }
+    extend(page(ctx,args,move p)?,extra)
+}

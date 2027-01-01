@@ -1,0 +1,152 @@
+namespace whatsapp
+
+priv const APPLE_EPOCH: f64 = 978307200.0
+priv const REPLAY_MS: i64 = 300000
+priv const MAX_POSTS: u64 = 20
+
+priv fn signed_agent(row: std.json.Value) -> bool {
+    if !yes(row,"from_me") { return false }
+    let body = std.text.lower(text(row,"text"))
+    let lines = std.text.trim_end(body).lines()
+    if lines.is_empty() { return false }
+    let last = lines[lines.len()-1]
+    (last.starts_with("— ") && (last.ends_with(", ai agent") || last.ends_with("'s agent") ||
+        last.ends_with("’s agent"))) || body.starts_with("soy el agente de ia de ")
+}
+
+priv fn message_time(row: std.json.Value) -> Option<i64> {
+    let .Some(stamp) = field(row,"timestamp").as_f64() else { return .None }
+    let ms = ((stamp + APPLE_EPOCH) * 1000.0).round()
+    if !ms.is_finite() || ms < -9223372036854775808.0 || ms >= 9223372036854775808.0 { return .None }
+    .Some(ms.to_i64())
+}
+
+priv fn inline_text(row: std.json.Value, channel: str) -> str {
+    let direct = !channel.ends_with("@g.us")
+    let name = text(row,"chat_name")
+    let source = text(row,"from")
+    let sender = if yes(row,"from_me") { "You" }
+        else if direct && !name.is_empty() { name }
+        else if !source.is_empty() && !source.ends_with("@g.us") { source }
+        else if direct { channel.clone() } else { "Unknown sender" }
+    let content = text(row,"text")
+    let body = if content.is_empty() { "[No text]" } else { content }
+    let suffix = if yes(row,"text_truncated") || int(row,"text_truncated") == 1 { " [truncated]" } else { "" }
+    "$sender: $body$suffix"
+}
+
+priv struct Scan { high: i64, messages: Vec<(i64,i64)> }
+
+priv fn scan_chat(ctx: u64, watch: std.json.Value, mut cache: Vec<std.json.Value>) -> Scan needs { Platform } fails { Error } {
+    let channel = text(watch,"channel")
+    let high = int(watch,"high_ms")
+    let after = std.num.max(int(watch,"since_ms"),std.num.max(high,std.i64.MIN + REPLAY_MS) - REPLAY_MS)
+    let result = Scan { high, messages:[] }
+    let cursor: std.json.Value = .Null
+    loop {
+        let args = object([("chat_id",string(channel)),("limit",number(100))])
+        if !cursor.is_null() { args = extend(args,[("cursor",cursor.clone())]) }
+        let page = read(ctx,"read_messages",args)?
+        let rows = field(page,"messages")
+        if !rows.is_array() { fail Error { message:"Invalid messages page from the reader" } }
+        for row in values(rows) {
+            let .Some(time) = message_time(row) else { continue }
+            if time <= after { return result }
+            result.high = std.num.max(result.high,time)
+            if signed_agent(row) { continue }
+            let .Some(id) = field(row,"id").as_i64() else { fail Error { message:"Invalid message id from the reader" } }
+            result.messages.push((id,time))
+            if int(watch,"include_message_text") != 0 && cache.len() < MAX_POSTS && text(row,"chat_id") == channel {
+                cache.push(object([("channel",string(channel)),("id",number(id)),("time",number(time)),("body",string(inline_text(row,channel)))]))
+            }
+        }
+        let next = field(page,"next_cursor")
+        if !next.is_str() { return result }
+        if next == cursor { fail Error { message:"The reader repeated an unchanged cursor" } }
+        cursor = next
+    }
+}
+
+priv fn scan(ctx: u64, now: i64, source_error: std.json.Value) -> Vec<std.json.Value> needs { Platform } fails { Error } {
+    let cache: Vec<std.json.Value> = []
+    execute(ctx,"UPDATE watch SET hook=NULL WHERE expires_ms <= ?1 AND hook IS NOT NULL",[number(now)])?
+    execute(ctx,"DELETE FROM delivery WHERE watch IN (SELECT id FROM watch WHERE expires_ms <= ?1)",[number(now)])?
+    let watches = state(ctx,"SELECT w.id,t.channel,t.since_ms,t.high_ms,w.include_message_text FROM watch w JOIN watch_target t ON t.watch=w.id WHERE w.hook IS NOT NULL ORDER BY w.rowid,t.channel",[])?
+    let completed: Vec<str> = []
+    for watch in values(watches) {
+        let id = text(watch,"id")
+        let channel = text(watch,"channel")
+        if !completed.contains(id) { completed.push(id.clone()) }
+        let result = scan_chat(ctx,watch,mut cache) catch {
+            Error { .. } => {
+                execute(ctx,"UPDATE watch_target SET scan_error=COALESCE(?3,'Could not read the watched WhatsApp chat') WHERE watch=?1 AND channel=?2",
+                    [string(id),string(channel),source_error.clone()])?
+                continue
+            }
+        }
+        begin(ctx)?
+        let inserted = false
+        for message in result.messages {
+            let changed = state(ctx,"INSERT OR IGNORE INTO delivery (watch,message_id,time_ms,due_ms,require_ack,channel,include_message_text) SELECT id,?2,?3,?4,require_ack,?5,include_message_text FROM watch WHERE id=?1 AND hook IS NOT NULL",
+                [string(id),number(message.0),number(message.1),number(now),string(channel)])?
+            if changed == number(1) { inserted = true }
+        }
+        execute(ctx,"UPDATE watch_target SET high_ms=MAX(high_ms,?3),scan_error=?4 WHERE watch=?1 AND channel=?2",
+            [string(id),string(channel),number(result.high),source_error.clone()])?
+        execute(ctx,"UPDATE watch SET high_ms=CASE WHEN channel=?5 THEN MAX(high_ms,?2) ELSE high_ms END,last_event_ms=CASE WHEN ?4 THEN ?3 ELSE last_event_ms END WHERE id=?1",
+            [string(id),number(result.high),number(now),flag(inserted),string(channel)])?
+        commit(ctx)?
+    }
+    for id in completed {
+        execute(ctx,"UPDATE watch SET scan_error=(SELECT scan_error FROM watch_target WHERE watch=?1 AND scan_error IS NOT NULL ORDER BY channel LIMIT 1),last_ok_ms=CASE WHEN NOT EXISTS(SELECT 1 FROM watch_target WHERE watch=?1 AND scan_error IS NOT NULL) THEN ?2 ELSE last_ok_ms END WHERE id=?1",
+            [string(id),number(now)])?
+    }
+    cache
+}
+
+priv fn original(ctx: u64, delivery: std.json.Value, cache: Vec<std.json.Value>) -> str needs { Platform } fails { Error } {
+    let channel = text(delivery,"channel")
+    let id = int(delivery,"message_id")
+    let time = int(delivery,"time_ms")
+    for item in cache {
+        if text(item,"channel") == channel && int(item,"id") == id && int(item,"time") == time { return text(item,"body") }
+    }
+    // Retries can outlive the scan window. Seek just above the rounded timestamp.
+    let before = (std.num.min(time,std.i64.MAX-1) + 1).to_f64() / 1000.0 - APPLE_EPOCH
+    let cursor = array([std.json.Value.from_f64(before),number(std.i64.MAX)]).encode()
+    loop {
+        let page = read(ctx,"read_messages",object([("chat_id",string(channel)),("limit",number(100)),("cursor",string(cursor))]))?
+        let rows = field(page,"messages")
+        if !rows.is_array() { fail Error { message:"Invalid reader page" } }
+        for row in values(rows) {
+            let .Some(stamp) = message_time(row) else { continue }
+            if stamp < time { fail Error { message:"Message unavailable" } }
+            if stamp == time && field(row,"id") == number(id) && text(row,"chat_id") == channel {
+                return inline_text(row,channel)
+            }
+        }
+        let next = text(page,"next_cursor")
+        if next.is_empty() || next == cursor { fail Error { message:"Message unavailable" } }
+        cursor = next
+    }
+}
+
+priv fn body(ctx: u64, delivery: std.json.Value, cache: Vec<std.json.Value>) -> std.json.Value needs { Platform } fails { Error } {
+    let watch = text(delivery,"watch")
+    let channel = text(delivery,"channel")
+    let id = int(delivery,"message_id")
+    let time = int(delivery,"time_ms")
+    let attempt = int(delivery,"attempt")
+    let key = "$channel:$id"
+    let seconds = time / 1000
+    let stamp = "$seconds."
+    std.text.push_pad_start(mut stamp,std.text.show(time % 1000),3,std.text.Char('0'))
+    let payload = object([("source",string("whatsapp")),("provider",string("whatsapp")),
+        ("watchId",string(watch)),("channel",string(channel)),("key",string(key)),("eventKey",string(key)),
+        ("requireAck",flag(int(delivery,"require_ack") != 0)),("messageId",number(id)),("latestTs",string(stamp)),
+        ("attempt",number(attempt)),("deliveryKey",string("$watch:$key:$attempt"))])
+    if int(delivery,"include_text") != 0 {
+        return extend(payload,[("messagesText",string(original(ctx,delivery,cache)?))])
+    }
+    payload
+}
